@@ -1,6 +1,7 @@
 import sys
 import os
 import traceback
+import threading
 
 def write_log(msg):
     """写入启动日志（与运行日志共用同一套逻辑，统一保存到项目 logs/ 目录）"""
@@ -34,6 +35,41 @@ def setup_error_logging():
         sys.__excepthook__(exctype, value, tb)
     
     sys.excepthook = exception_hook
+
+    def thread_exception_hook(args):
+        # 线程级未捕获异常：覆盖引擎/子树等所有工作线程。
+        # 否则打包后 stderr 被丢弃，线程崩溃将完全无日志输出。
+        try:
+            tb_lines = "".join(traceback.format_exception(
+                args.exc_type, args.exc_value, args.exc_traceback))
+            thread_name = getattr(args.thread, "name", "?")
+            write_log(f"THREAD EXCEPTION ({thread_name}): {tb_lines}")
+            from bt_utils.log_manager import LogManager
+            LogManager.debug_print(
+                f"[THREAD-CRASH] thread='{thread_name}': {tb_lines}"
+            )
+        except Exception:
+            pass
+        # 保留 Python 默认线程异常处理（含未设 hook 时的默认输出）
+        threading._excepthook(args)
+
+    threading.excepthook = thread_exception_hook
+
+    # faulthandler：进程级 segfault / 卡死时可 dump 全线程调用栈到 logs/
+    # all_threads=True 确保能抓出引擎线程 / 子树线程卡死现场
+    try:
+        import faulthandler
+        from bt_utils.log_manager import LogManager
+        log_dir = LogManager._get_log_dir()
+        os.makedirs(log_dir, exist_ok=True)
+        fd = os.open(
+            os.path.join(log_dir, "faulthandler.log"),
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND
+        )
+        faulthandler.enable(fd, all_threads=True)
+    except Exception:
+        pass
+
     try:
         from bt_utils.log_manager import LogManager
         return LogManager.get_log_file_path()
@@ -58,10 +94,10 @@ except Exception as e:
     write_log(f"DPI awareness initialization failed: {e}")
     traceback.print_exc()
 
-write_log("Importing json and logging...")
-import json
+write_log("Importing logging...")
 import logging
-write_log("json and logging imported successfully")
+from bt_utils.json_io import load_json
+write_log("logging imported successfully")
 
 def get_resource_path(relative_path):
     """获取资源文件的绝对路径，支持PyInstaller打包后的路径"""
@@ -75,13 +111,12 @@ def load_version():
     
     if os.path.exists(build_info_file):
         try:
-            with open(build_info_file, 'r', encoding='utf-8') as f:
-                build_info = json.load(f)
-                return build_info.get('version', '1.0.0')
+            build_info = load_json(build_info_file)
+            return build_info.get('version', '0.0.0')
         except Exception:
             pass
     
-    return "1.2.2a"
+    return "0.0.0"
 
 def load_github_info():
     """从build_info.json加载GitHub仓库信息"""
@@ -89,10 +124,9 @@ def load_github_info():
     
     if os.path.exists(build_info_file):
         try:
-            with open(build_info_file, 'r', encoding='utf-8') as f:
-                build_info = json.load(f)
-                github = build_info.get('github', {})
-                return github.get('owner', 'wdhq4261761'), github.get('repo', 'autodoor_behavior_tree')
+            build_info = load_json(build_info_file)
+            github = build_info.get('github', {})
+            return github.get('owner', 'wdhq4261761'), github.get('repo', 'autodoor_behavior_tree')
         except Exception:
             pass
     
@@ -296,15 +330,29 @@ def run_headless(tree_file, project_root=None):
 
 def main():
     # CLI 模式检测
-    if len(sys.argv) > 1 and sys.argv[1] in ("run", "schedule", "status", "stop", "daemon", "remote", "plugin", "config"):
-        from cli import main as cli_main
-        cli_main()
-        return
+    # 命令名从 cli.COMMAND_NAMES 取，避免与 cli.py 的子命令定义漂移。
+    # 打包成 exe 后这是 CLI 的唯一入口，漏一个命令就会退回 GUI 启动。
+    if len(sys.argv) > 1:
+        _cli_commands = None
+        try:
+            from cli import COMMAND_NAMES as _cli_commands
+        except Exception as _e:
+            write_log(f"CLI command table unavailable: {_e}")
+        if _cli_commands is None:
+            # 兜底：与 cli.py 的 COMMAND_NAMES 保持一致
+            _cli_commands = ("run", "status", "stop", "schedule", "daemon",
+                             "remote", "plugin", "config", "ai", "assets")
+        if sys.argv[1] in _cli_commands:
+            from cli import main as cli_main
+            cli_main()
+            return
 
     args = parse_args()
 
     if args.headless:
-        run_headless(args.headless, args.project)
+        code = run_headless(args.headless, args.project)
+        if code:
+            sys.exit(code)
         return
 
     ensure_workspace_exists()

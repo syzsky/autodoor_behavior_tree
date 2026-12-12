@@ -110,17 +110,19 @@ class LogManager:
     
     @classmethod
     def _get_log_dir(cls) -> str:
-        """获取日志目录（项目根目录/logs）
+        """获取日志目录（应用主目录/logs）
 
-        日志统一保存在项目根目录下的 logs 文件夹中，
+        日志统一保存在应用主目录下的 logs 文件夹中，
         实时日志与历史日志共用同一套逻辑（时间戳文件）。
         目录创建失败时回退当前目录。
+
+        注意：这里必须用 get_app_home() 而不是 __file__ 推算。
+        打包后 __file__ 位于 _internal/ 内，用它会写进只读的安装目录，
+        既导致用户找不到日志，也会在覆盖升级时被清空。
         """
         try:
-            # 项目根目录 = 本文件所在目录的上一级（bt_utils -> 项目根）
-            project_root = os.path.dirname(
-                os.path.dirname(os.path.abspath(__file__)))
-            log_dir = os.path.join(project_root, "logs")
+            from bt_utils.resource_manager import get_app_home
+            log_dir = os.path.join(get_app_home(), "logs")
             os.makedirs(log_dir, exist_ok=True)
             return log_dir
         except Exception:
@@ -297,14 +299,18 @@ class LogManager:
                 pass
     
     def log(self, entry: LogEntry) -> None:
-        """记录日志（仅前端显示，不输出到终端）
-        
-        Args:
-            entry: 日志条目
+        """记录日志（前端显示 + 失败类同步落盘）
+
+        失败/超时/中止类前端日志追加写入 debug 文件，
+        确保 GUI 崩溃或退出后仍有节点现场可查。
         """
         if self._should_suppress_log(entry):
             return
-        
+
+        # 失败类落盘（成功/信息类仅前端显示，避免文件被正常日志刷屏）
+        if entry.level in (LogLevel.FAILURE, LogLevel.TIMEOUT, LogLevel.ABORTED):
+            self._write_file_log(entry.format())
+
         with self._buffer_lock:
             self._buffer.append(entry)
         

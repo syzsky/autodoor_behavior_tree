@@ -7,10 +7,14 @@ import time
 from .status import NodeStatus
 from .config import NodeConfig
 from bt_utils.helpers import get_random_interval
+from bt_utils.json_io import load_json
 from bt_utils.log_manager import LogManager
 
 if TYPE_CHECKING:
     from .context import ExecutionContext
+
+
+WINDOW_SIZE_TOLERANCE_PX = 2
 
 
 class Node(ABC):
@@ -155,11 +159,6 @@ class Node(ABC):
         return status
 
     def _reset_for_retry(self) -> None:
-        LogManager.debug_print(
-            f"[DEBUG] _reset_for_retry: {self.NODE_TYPE} '{self.name}' (id={self.node_id}) "
-            f"BEFORE: status={self.status.name}, current_index={getattr(self, 'current_index', 'N/A')}, "
-            f"_child_index={self._child_index}, _children_running={self._children_running}"
-        )
         self.status = NodeStatus.RUNNING
         self._tick_count = 0
         self._start_time = None
@@ -170,20 +169,7 @@ class Node(ABC):
         if hasattr(self, '_last_child_finish_time'):
             self._last_child_finish_time = None
         for child in self.children:
-            LogManager.debug_print(
-                f"[DEBUG] _reset_for_retry: resetting child {child.NODE_TYPE} '{child.name}' "
-                f"(id={child.node_id}), child.status BEFORE reset={child.status.name}"
-            )
             child.reset()
-            LogManager.debug_print(
-                f"[DEBUG] _reset_for_retry: child {child.NODE_TYPE} '{child.name}' "
-                f"(id={child.node_id}), child.status AFTER reset={child.status.name}"
-            )
-        LogManager.debug_print(
-            f"[DEBUG] _reset_for_retry: {self.NODE_TYPE} '{self.name}' (id={self.node_id}) "
-            f"AFTER: status={self.status.name}, current_index={getattr(self, 'current_index', 'N/A')}, "
-            f"_child_index={self._child_index}, _children_running={self._children_running}"
-        )
 
     def _reset_for_repeat(self) -> None:
         """重复执行时重置状态（保留重复计数器）"""
@@ -890,6 +876,15 @@ class ConditionNode(Node):
             match = re.search(r'RGB\s*\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)', color_config, re.IGNORECASE)
             if match:
                 return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+            # 十六进制颜色: #RRGGBB / RRGGBB / #RGB（最常见格式，此前未支持）
+            hex6 = re.match(r'^#?([0-9a-fA-F]{6})$', color_config.strip())
+            if hex6:
+                h = hex6.group(1)
+                return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+            hex3 = re.match(r'^#?([0-9a-fA-F]{3})$', color_config.strip())
+            if hex3:
+                h = hex3.group(1)
+                return tuple(int(c * 2, 16) for c in h)
             try:
                 parts = [int(x.strip()) for x in color_config.split(",")]
                 if len(parts) >= 3:
@@ -899,20 +894,44 @@ class ConditionNode(Node):
         return (255, 0, 0)
 
     def _adjust_position(self, position: tuple, context=None) -> tuple:
-        """调整坐标（加上区域偏移）
+        """把检测到的「图像内坐标」换算为「屏幕绝对坐标」
+
+        三种情形：
+
+        1. 配置了 region：截图是该 region 的裁剪，图像原点即 region 左上角，
+           加上 region 偏移即可。
+        2. 未配置 region 且绑定了窗口：截图是窗口图像，坐标是窗口内相对坐标，
+           @p 原样返回，由 ExecutionContext 的 execute_mouse_* 负责换算。
+        3. 未配置 region 且未绑定窗口：截图是**整个虚拟桌面**，其图像原点对应
+           虚拟桌面左上角 (min_x, min_y)。多显示器时 min_x/min_y 可能为负
+           （副屏挂在主屏左侧/上方），此时若不补偿，点击位置会整体偏移
+           |min_x| 像素且不会报错——这类缺陷极难排查。
 
         Args:
-            position: 相对位置
+            position: 图像内坐标
             context: 执行上下文
 
         Returns:
-            绝对位置
+            屏幕绝对坐标（或窗口内相对坐标）
         """
         if position is None:
             return None
         region = self._get_effective_region(context) if context else self._parse_region(self.config.get("region", None))
         if region:
             return (position[0] + region[0], position[1] + region[1])
+
+        # 绑定窗口时为窗口内相对坐标，交给 execute_mouse_* 换算
+        if context is not None and getattr(context, "get_bound_window", None):
+            if context.get_bound_window():
+                return position
+
+        try:
+            from bt_utils.screen_utils import get_virtual_screen_bounds
+            min_x, min_y, _, _ = get_virtual_screen_bounds()
+            if min_x or min_y:
+                return (position[0] + min_x, position[1] + min_y)
+        except Exception:
+            pass
         return position
 
     def _apply_offset(self, position: tuple) -> tuple:
@@ -1000,12 +1019,6 @@ class ConditionNode(Node):
         status = NodeStatus.SUCCESS if result else NodeStatus.FAILURE
         self.status = status
 
-        LogManager.debug_print(
-            f"[DEBUG] ConditionNode._tick_internal: {self.NODE_TYPE} '{self.name}' "
-            f"(id={self.node_id}) condition_result={result}, final_status={status.name}, "
-            f"consecutive_same={self._consecutive_same_count}"
-        )
-
         if status == NodeStatus.SUCCESS and self.children:
             context.notify_node_status(self.node_id, "success")
             self._children_running = True
@@ -1089,7 +1102,18 @@ class ConditionNode(Node):
 
         cx, cy = int(pos[0]), int(pos[1])
         r = self._DEFAULT_REGION_RADIUS
-        return (max(0, cx - r), max(0, cy - r), cx + r, cy + r)
+
+        # 边界用虚拟桌面范围而非 0：多显示器时虚拟桌面原点可为负，
+        # 直接用 max(0, ...) 会把副屏上的区域错误裁到主屏
+        try:
+            from bt_utils.screen_utils import get_virtual_screen_bounds
+            min_x, min_y, max_x, max_y = get_virtual_screen_bounds()
+        except Exception:
+            min_x = min_y = 0
+            max_x = max_y = 10 ** 6
+
+        return (max(min_x, cx - r), max(min_y, cy - r),
+                min(max_x, cx + r), min(max_y, cy + r))
 
     def _resolve_dynamic_region(self, context):
         use_last_pos = self.config.get_bool("region_use_last_pos", True)
@@ -1191,7 +1215,6 @@ class ActionNode(Node):
             if is_bg_mode:
                 # 后台模式不需要切换窗口
                 if not self._children_running:
-                    LogManager.debug_print(f"[DEBUG] ActionNode '{self.name}' 后台模式，跳过窗口切换")
                     status = self._execute_action(context)
                     self.status = status
 
@@ -1211,48 +1234,31 @@ class ActionNode(Node):
             
             if not self._window_switched:
                 self._was_already_foreground = WindowManager.is_foreground_window(bound_window)
-                window_rect = WindowManager.get_window_rect(bound_window)
                 foreground_hwnd = WindowManager.get_foreground_window()
                 
-                LogManager.run_log(f"[WIN] ActionNode '{self.name}' 窗口切换检查开始")
-                LogManager.run_log(f"[WIN] ActionNode '{self.name}' bound_window={bound_window}, rect={window_rect}")
-                LogManager.run_log(f"[WIN] ActionNode '{self.name}' 当前前台窗口 hwnd={foreground_hwnd}")
-                LogManager.run_log(f"[WIN] ActionNode '{self.name}' was_already_foreground={self._was_already_foreground}")
-                
                 if self._was_already_foreground:
-                    LogManager.run_log(f"[WIN] ActionNode '{self.name}' 绑定窗口已在前台，跳过切换")
                     self._window_switched = True
                 else:
                     if self._original_foreground_window is None:
                         self._original_foreground_window = foreground_hwnd
-                        LogManager.run_log(f"[WIN] ActionNode '{self.name}' 保存原始前台窗口 hwnd={self._original_foreground_window}")
                     
                     max_retries = 3
                     switch_success = False
                     
                     for attempt in range(max_retries):
                         retry_delay = 0.1 * (2 ** attempt)
-                        LogManager.run_log(f"[WIN] ActionNode '{self.name}' 准备切换到绑定窗口 (尝试 {attempt + 1}/{max_retries})")
-                        switch_start = time.time()
-                        switch_result = context.smart_switch_to_bound_window()
-                        switch_elapsed_ms = (time.time() - switch_start) * 1000
+                        context.smart_switch_to_bound_window()
                         after_switch_foreground = WindowManager.is_foreground_window(bound_window)
-                        LogManager.run_log(f"[WIN] ActionNode '{self.name}' 窗口切换完成 result={switch_result}, 耗时={switch_elapsed_ms:.2f}ms")
-                        LogManager.run_log(f"[WIN] ActionNode '{self.name}' 切换后绑定窗口是否在前台={after_switch_foreground}")
                         
                         if after_switch_foreground:
-                            LogManager.run_log(f"[WIN] ActionNode '{self.name}' 窗口切换成功")
                             switch_success = True
                             break
                         else:
-                            LogManager.run_log(f"[WIN] ActionNode '{self.name}' 窗口切换失败，等待 {retry_delay}s 后重试")
                             time.sleep(retry_delay)
                     
                     if switch_success:
                         self._window_switched = True
-                        LogManager.run_log(f"[WIN] ActionNode '{self.name}' window_switched 标记已设置")
                     else:
-                        LogManager.run_log(f"[WIN] ActionNode '{self.name}' 窗口切换失败，返回 FAILURE")
                         LogManager.instance().log_failure(
                             node_type="动作节点",
                             node_name=self.name,
@@ -1263,31 +1269,18 @@ class ActionNode(Node):
             else:
                 is_foreground_now = WindowManager.is_foreground_window(bound_window)
                 if not is_foreground_now:
-                    LogManager.run_log(f"[WIN] ActionNode '{self.name}' 检测到绑定窗口已不在前台，重新切换")
                     self._window_switched = False
                     self._was_already_foreground = False
                     return NodeStatus.RUNNING
             
-            LogManager.run_log(f"[WIN] ActionNode '{self.name}' 执行动作...")
-            action_start = time.time()
             status = self._execute_action(context)
-            action_elapsed_ms = (time.time() - action_start) * 1000
-            LogManager.run_log(f"[WIN] ActionNode '{self.name}' 动作执行完成 status={status}, 耗时={action_elapsed_ms:.2f}ms")
             
             if status != NodeStatus.RUNNING:
-                LogManager.run_log(f"[WIN] ActionNode '{self.name}' 动作非 RUNNING，准备恢复前台窗口")
                 if not self._was_already_foreground and self._original_foreground_window is not None:
-                    restore_start = time.time()
                     from bt_utils.window_manager import WindowManager
                     if WindowManager.is_window_valid(self._original_foreground_window):
                         WindowManager.set_foreground_window(self._original_foreground_window)
                         context._previous_foreground_window = None
-                        restore_elapsed_ms = (time.time() - restore_start) * 1000
-                        LogManager.run_log(f"[WIN] ActionNode '{self.name}' 恢复原前台窗口 hwnd={self._original_foreground_window}，耗时={restore_elapsed_ms:.2f}ms")
-                    else:
-                        LogManager.run_log(f"[WIN] ActionNode '{self.name}' 原始前台窗口已无效，跳过恢复")
-                else:
-                    LogManager.run_log(f"[WIN] ActionNode '{self.name}' 绑定窗口原本就在前台，无需恢复")
                 self._window_switched = False
                 self._was_already_foreground = False
                 self._original_foreground_window = None
@@ -1329,10 +1322,6 @@ class ActionNode(Node):
     def _tick_async(self, context: "ExecutionContext") -> NodeStatus:
         async_executor = context.get_async_executor()
         if not async_executor:
-            LogManager.debug_print(
-                f"[DEBUG] ActionNode._tick_async: {self.NODE_TYPE} '{self.name}' "
-                f"(id={self.node_id}) 未配置异步执行器，降级为同步执行"
-            )
             return self._execute_with_decorators(context, self._tick_internal)
 
         if self.status != NodeStatus.RUNNING and not self._async_started:
@@ -1355,10 +1344,6 @@ class ActionNode(Node):
 
             async_executor.submit(self.node_id, _async_func, timeout_ms)
             self._async_started = True
-            LogManager.debug_print(
-                f"[DEBUG] ActionNode._tick_async: {self.NODE_TYPE} '{self.name}' "
-                f"(id={self.node_id}) 已提交异步任务"
-            )
             return NodeStatus.RUNNING
 
         if async_executor.is_done(self.node_id):
@@ -1442,7 +1427,13 @@ class StartNode(CompositeNode):
         bind_window = self.config.get_bool("bind_window", False)
         window_title = self.config.get("window_title", "")
         if bind_window and window_title and not self._window_bound:
-            self._bind_window_to_context(context)
+            if not self._bind_window_to_context(context):
+                LogManager.instance().log_failure(
+                    node_type="开始节点",
+                    node_name=self.name,
+                    reason=f"必需窗口未找到: '{window_title}'",
+                )
+                return NodeStatus.FAILURE
             self._window_bound = True
 
         if not self.children:
@@ -1492,7 +1483,7 @@ class StartNode(CompositeNode):
         for child in self.children:
             child.reset()
 
-    def _bind_window_to_context(self, context: "ExecutionContext") -> None:
+    def _bind_window_to_context(self, context: "ExecutionContext") -> bool:
         from bt_utils.window_manager import WindowManager
 
         window_hwnd = self.config.get_int("window_hwnd", 0)
@@ -1507,28 +1498,36 @@ class StartNode(CompositeNode):
 
         if hwnd:
             context.bind_window(hwnd)
-            rect = WindowManager.get_window_rect(hwnd)
-            title = WindowManager.get_window_title(hwnd)
-            actual_pid = WindowManager.get_window_pid(hwnd)
-
-            if find_method == "hwnd":
-                LogManager.debug_print(f"[DEBUG] StartNode 通过句柄绑定窗口: hwnd={hwnd}, title='{title}', rect={rect}")
-            elif find_method == "pid":
-                LogManager.debug_print(f"[DEBUG] StartNode 通过PID绑定窗口: pid={window_pid}, hwnd={hwnd}, title='{title}', rect={rect}")
-            else:
-                LogManager.debug_print(f"[DEBUG] StartNode 通过标题绑定窗口: title='{window_title}', hwnd={hwnd}, actual_title='{title}', pid={actual_pid}, rect={rect}")
-                if actual_pid and actual_pid != window_pid:
-                    LogManager.debug_print(f"[DEBUG] StartNode 提示: 窗口PID已变更 ({window_pid} -> {actual_pid})，建议重新选择窗口")
-
             if window_hwnd != hwnd:
                 self.config.set("window_hwnd", hwnd)
+
+            restore_size = self.config.get_bool("restore_window_size", True)
+            if restore_size and not WindowManager.is_minimized(hwnd):
+                if WindowManager.is_maximized(hwnd):
+                    self.config.set("window_maximized", True)
+                else:
+                    recorded = WindowManager.parse_window_size(self.config.get("window_size", ""))
+                    current = WindowManager.get_window_size(hwnd)
+                    if recorded:
+                        if current and (abs(current[0] - recorded[0]) > WINDOW_SIZE_TOLERANCE_PX or
+                                        abs(current[1] - recorded[1]) > WINDOW_SIZE_TOLERANCE_PX):
+                            if not WindowManager.set_window_size(hwnd, recorded):
+                                LogManager.instance().log_failure(
+                                    node_type="开始节点",
+                                    node_name=self.name,
+                                    reason=f"窗口尺寸还原失败: {WindowManager.format_window_size(recorded)}"
+                                )
+                    elif current:
+                        self.config.set("window_size", WindowManager.format_window_size(current))
+                        self.config.set("window_maximized", False)
+            return True
         else:
             LogManager.instance().log_failure(
                 node_type="开始节点",
                 node_name=self.name,
                 reason=f"未找到窗口: hwnd={window_hwnd}, pid={window_pid}, title='{window_title}'"
             )
-            LogManager.debug_print(f"[DEBUG] StartNode 未找到窗口: hwnd={window_hwnd}, pid={window_pid}, title='{window_title}'")
+            return False
     
     def _reset_for_retry(self) -> None:
         """重试时重置状态（保留重试计数器）"""
@@ -1707,7 +1706,6 @@ class SubtreeNode(CompositeNode):
             if is_encrypted:
                 self._inject_aut_parameters(self._subtree_context)
 
-            LogManager.debug_print(f"[SubtreeNode] 加载子树成功: {self._loaded_path} (项目: {subtree_project_dir})")
             return True
 
         except Exception as e:
@@ -1782,9 +1780,7 @@ class SubtreeNode(CompositeNode):
         project_json = os.path.join(project_dir, "project.json")
         if os.path.exists(project_json):
             try:
-                with open(project_json, 'r', encoding='utf-8') as f:
-                    import json
-                    proj_data = json.load(f)
+                proj_data = load_json(project_json)
                 main_tree = proj_data.get("main_tree", "tree.json")
                 tree_path = os.path.join(project_dir, main_tree)
                 if os.path.exists(tree_path):
@@ -1823,9 +1819,7 @@ class SubtreeNode(CompositeNode):
             if not os.path.exists(project_json):
                 return False, None
 
-            with open(project_json, 'r', encoding='utf-8') as f:
-                import json as _json
-                proj_data = _json.load(f)
+            proj_data = load_json(project_json)
 
             if proj_data.get("encrypted") and proj_data.get("aut_file"):
                 aut_path = os.path.join(project_dir, proj_data["aut_file"])
@@ -1878,7 +1872,6 @@ class SubtreeNode(CompositeNode):
             return tree_data
 
         except ImportError:
-            LogManager.debug_print(f"[SubtreeNode] file_decoder 模块不可用，跳过加密子树加载")
             return None
         except Exception as e:
             LogManager.instance().log_failure(
@@ -1915,7 +1908,6 @@ class SubtreeNode(CompositeNode):
         except ImportError:
             return None
         except Exception:
-            LogManager.debug_print(f"[SubtreeNode] 获取解密密钥失败")
             return None
 
     def _inject_aut_parameters(self, sub_context: "ExecutionContext"):

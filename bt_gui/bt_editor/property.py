@@ -5,10 +5,12 @@ import json
 import customtkinter as ctk
 import tkinter as tk
 from tkinter import filedialog, messagebox
+from PIL import Image
 
 from ..theme import Theme
 from .constants import CONDITION_NODES, ACTION_NODES, COMPOSITE_NODES, INTERFACE_NODES
 from bt_utils.log_manager import LogManager
+from bt_utils.json_io import load_json
 
 
 def _subtree_dirs_identical(src_dir: str, dst_dir: str) -> bool:
@@ -64,6 +66,9 @@ NODE_CONFIG_SCHEMAS = {
         {"key": "region_offset", "label": "区域偏移量", "type": "region_offset", "default": [-50, -50, 50, 50], "hide_if": {"field": "region_mode", "value": "fixed"}},
         {"key": "template_path", "label": "模板路径", "type": "screenshot", "width": 120, "filetypes": [("图像文件", "*.png *.jpg *.jpeg *.bmp"), ("所有文件", "*.*")]},
         {"key": "threshold", "label": "匹配阈值(%)", "type": "number", "min": 0, "max": 100, "default": 80},
+        {"key": "multi_scale", "label": "多尺度匹配", "type": "bool", "default": False},
+        {"key": "scale_range", "label": "缩放范围", "type": "text", "default": "0.85,1.15", "hide_if": {"field": "multi_scale", "value": False}},
+        {"key": "scale_steps", "label": "缩放步数", "type": "number", "min": 1, "max": 20, "default": 5, "hide_if": {"field": "multi_scale", "value": False}},
         {"key": "position_key", "label": "位置变量名", "type": "text", "default": ""},
         {"key": "offset", "label": "坐标偏移", "type": "offset"},
     ],
@@ -316,6 +321,8 @@ NODE_CONFIG_SCHEMAS = {
     "StartNode": [
         {"key": "bind_window", "label": "绑定窗口", "type": "bool", "default": False},
         {"key": "window_title", "label": "窗口标题", "type": "window_select", "default": "", "hide_if": {"field": "bind_window", "value": False}},
+        {"key": "restore_window_size", "label": "自动还原窗口尺寸", "type": "bool", "default": True, "hide_if": {"field": "bind_window", "value": False}},
+        {"key": "window_size", "label": "窗口尺寸（宽x高）", "type": "window_size", "default": "", "hide_if": {"field": "bind_window", "value": False}},
         {"key": "window_pid", "label": "窗口PID", "type": "number", "default": 0, "hidden": True},
         {"key": "window_hwnd", "label": "窗口句柄", "type": "number", "default": 0, "hidden": True},
     ],
@@ -490,6 +497,69 @@ class TextField(FieldWidget):
         else:
             self.var.set("")
     
+    def get_value(self) -> Any:
+        return self.var.get()
+
+
+class WindowSizeField(FieldWidget):
+    """窗口尺寸只读输入框，右侧提供“读取窗口尺寸”按钮。"""
+
+    def __init__(self, master, label: str, key: str, on_change: Callable,
+                 on_read_size: Callable, **kwargs):
+        self._on_read_size = on_read_size
+        super().__init__(master, label, key, on_change, **kwargs)
+        self._create_widget()
+
+    def _create_widget(self):
+        row = ctk.CTkFrame(self, fg_color="transparent")
+        row.pack(fill="x")
+
+        self.var = tk.StringVar(value="")
+        self.entry = ctk.CTkEntry(
+            row,
+            textvariable=self.var,
+            font=Theme.get_font('sm'),
+            height=Theme.DIMENSIONS['input_height'],
+            fg_color=self._dark_colors['bg_tertiary'],
+            border_color=self._dark_colors['border'],
+            text_color=self._dark_colors['text_primary'],
+            corner_radius=Theme.DIMENSIONS['button_corner_radius'],
+            state="disabled",
+        )
+        self.read_btn = ctk.CTkButton(
+            row,
+            text="读取窗口尺寸",
+            font=Theme.get_font('sm'),
+            width=130,
+            height=Theme.DIMENSIONS['input_height'],
+            fg_color=self._dark_colors['primary'],
+            hover_color=self._dark_colors['primary_hover'],
+            corner_radius=Theme.DIMENSIONS['button_corner_radius'],
+            command=self._read_current_size,
+        )
+        self.read_btn.pack(side="right")
+
+        self.entry.pack(side="left", fill="x", expand=True, padx=(0, Theme.DIMENSIONS['spacing_xs']))
+        self.after_idle(self._fit_button_width)
+
+    def _fit_button_width(self):
+        """按钮宽度贴合文字，仅保留少量内边距。"""
+        if not self.read_btn.winfo_exists():
+            return
+        text_width = self.read_btn._text_label.winfo_reqwidth()
+        if text_width <= 1:
+            return
+        scaling = ctk.ScalingTracker.get_widget_scaling(self.read_btn) or 1.0
+        self.read_btn.configure(width=max(60, int(text_width / scaling) + 10))
+
+    def _read_current_size(self):
+        self._on_read_size(self)
+
+    def set_value(self, value: Any):
+        self.entry.configure(state="normal")
+        self.var.set("" if value is None else str(value))
+        self.entry.configure(state="disabled")
+
     def get_value(self) -> Any:
         return self.var.get()
 
@@ -699,6 +769,153 @@ class TreeSelectField(FieldWidget):
         return self.var.get()
 
 
+class _SelectionOverlay:
+    """全屏区域选取遮罩的通用底座。
+
+    RegionField / PositionField / OffsetField / ScreenshotField /
+    RegionOffsetField 原先各自复制了同一套"最小化主窗口 → 按多显示器边界铺满
+    遮罩 → 放大镜跟随 → Esc 取消 → 清理"的逻辑；任何一处漏掉清理都会造成遮罩
+    残留或放大镜滞留在桌面。此底座集中实现该公共逻辑，并保证 close() 幂等。
+
+    典型用法::
+
+        overlay = _SelectionOverlay(app, alpha=0.3, cursor="cross")
+        try:
+            overlay.open()
+            def on_up(event):
+                try:
+                    ...
+                finally:
+                    overlay.close()
+            overlay.canvas.bind("<ButtonRelease-1>", on_up)
+        except ImportError:
+            overlay.close()
+            messagebox.showerror(...)
+
+    注意：screeninfo 缺失时 open() 抛出 ImportError，由调用方按各自文案提示；
+    放大镜库缺失时自动降级为 None（不显示放大镜）。
+    """
+
+    def __init__(self, app, *, alpha=0.3, cursor="cross", bg=None,
+                 use_canvas=True, magnifier_zoom=4, magnifier_size=150):
+        self.app = app
+        self._alpha = alpha
+        self._cursor = cursor
+        self._bg = bg
+        self._use_canvas = use_canvas
+        self._magnifier_zoom = magnifier_zoom
+        self._magnifier_size = magnifier_size
+
+        self.window = None
+        self.canvas = None
+        self.magnifier = None
+        self.min_x = 0
+        self.min_y = 0
+        self.max_x = 0
+        self.max_y = 0
+        self._magnifier_shown = False
+        self._closed = False
+
+    def open(self):
+        """创建全屏遮罩并抓取输入；screeninfo 缺失时抛出 ImportError"""
+        import time
+
+        self.app.iconify()
+        time.sleep(0.2)
+
+        import screeninfo
+
+        monitors = screeninfo.get_monitors()
+        self.min_x = min(m.x for m in monitors)
+        self.min_y = min(m.y for m in monitors)
+        self.max_x = max(m.x + m.width for m in monitors)
+        self.max_y = max(m.y + m.height for m in monitors)
+
+        self.window = tk.Toplevel(self.app)
+        self.window.geometry(
+            f"{self.max_x - self.min_x}x{self.max_y - self.min_y}+{self.min_x}+{self.min_y}"
+        )
+        self.window.overrideredirect(True)
+        self.window.attributes("-alpha", self._alpha)
+        self.window.attributes("-topmost", True)
+        window_cfg = {"cursor": self._cursor}
+        if self._bg:
+            window_cfg["bg"] = self._bg
+        self.window.configure(**window_cfg)
+
+        if self._use_canvas:
+            self.canvas = tk.Canvas(
+                self.window, bg=self._bg or "#000000", highlightthickness=0
+            )
+            self.canvas.pack(fill=tk.BOTH, expand=True)
+
+        try:
+            from bt_utils.magnifier import MagnifierWindow
+            self.magnifier = MagnifierWindow(
+                zoom_factor=self._magnifier_zoom, size=self._magnifier_size
+            )
+        except ImportError:
+            self.magnifier = None
+
+        self.window.bind("<Escape>", lambda e: self.close())
+        self.window.focus_set()
+        self.window.grab_set()
+        return self
+
+    def track_magnifier(self, event):
+        """放大镜跟随鼠标：首次显示，其后更新位置"""
+        if self.magnifier is None:
+            return
+        if not self._magnifier_shown:
+            self.magnifier.show(event.x_root, event.y_root)
+            self._magnifier_shown = True
+        else:
+            self.magnifier.update(event.x_root, event.y_root)
+
+    def hide_magnifier(self):
+        """隐藏放大镜"""
+        if self.magnifier is not None:
+            self.magnifier.hide()
+        self._magnifier_shown = False
+
+    def close(self, deiconify=True):
+        """隐藏放大镜、销毁遮罩（可选恢复主窗口）；幂等，可重复调用
+
+        Args:
+            deiconify: 是否同时恢复主窗口。截图流程需先销毁遮罩但保持主窗口
+                最小化，以便随后的截屏不包含主窗口，此时传入 False。
+        """
+        if self._closed:
+            return
+        self._closed = True
+        self.hide_magnifier()
+        if self.window is not None:
+            try:
+                self.window.destroy()
+            except Exception:
+                pass
+            self.window = None
+            self.canvas = None
+        if deiconify:
+            self.app.deiconify()
+
+    @staticmethod
+    def is_too_small(start, end, threshold=3):
+        """判断选区是否过小（任一边小于阈值，或起点缺失）"""
+        if start is None or end is None:
+            return True
+        return abs(end[0] - start[0]) < threshold or abs(end[1] - start[1]) < threshold
+
+    @staticmethod
+    def normalize_region(start, end):
+        """将两个绝对坐标点归一化为 (x1, y1, x2, y2)"""
+        return (
+            min(start[0], end[0]), min(start[1], end[1]),
+            max(start[0], end[0]), max(start[1], end[1]),
+        )
+
+
+
 class BoolField(FieldWidget):
     def __init__(self, master, label: str, key: str, on_change: Callable, default: bool = False, **kwargs):
         if default is None or default == "" or (not isinstance(default, bool) and str(default).lower() not in ("true", "false", "1", "0")):
@@ -774,125 +991,60 @@ class RegionField(FieldWidget):
         self.btn.bind("<ButtonRelease-1>", lambda e: self._start_selection())
     
     def _start_selection(self):
-        import time
-        from bt_utils.magnifier import MagnifierWindow
-        
+        overlay = _SelectionOverlay(
+            self.app, alpha=0.3, cursor="cross", bg=self._dark_colors['primary']
+        )
         try:
-            import screeninfo
-            
-            self.app.iconify()
-            
-            time.sleep(0.2)
-            
-            monitors = screeninfo.get_monitors()
-            min_x = min(monitor.x for monitor in monitors)
-            min_y = min(monitor.y for monitor in monitors)
-            max_x = max(monitor.x + monitor.width for monitor in monitors)
-            max_y = max(monitor.y + monitor.height for monitor in monitors)
-            
-            select_window = tk.Toplevel(self.app)
-            select_window.geometry(f"{max_x - min_x}x{max_y - min_y}+{min_x}+{min_y}")
-            select_window.overrideredirect(True)
-            select_window.attributes("-alpha", 0.3)
-            select_window.attributes("-topmost", True)
-            select_window.configure(cursor="cross", bg=self._dark_colors['primary'])
-            
-            canvas = tk.Canvas(select_window, bg=self._dark_colors['primary'], highlightthickness=0)
-            canvas.pack(fill=tk.BOTH, expand=True)
-            
-            start_x_abs = [0]
-            start_y_abs = [0]
-            start_x_rel = [0]
-            start_y_rel = [0]
+            overlay.open()
+
+            start_abs = [None]
             rect = [None]
-            
-            magnifier = MagnifierWindow(zoom_factor=4, size=150)
-            magnifier_shown = [False]
-            
-            def on_mouse_move(event):
-                if not magnifier_shown[0]:
-                    magnifier.show(event.x_root, event.y_root)
-                    magnifier_shown[0] = True
-                else:
-                    magnifier.update(event.x_root, event.y_root)
-            
+
+            def on_mouse_up(event):
+                end_abs = (event.x_root, event.y_root)
+                if overlay.is_too_small(start_abs[0], end_abs):
+                    # 先关闭遮罩与放大镜、恢复主窗口，再弹警告，避免警告框被遮挡而无法关闭
+                    overlay.close()
+                    messagebox.showwarning("警告", "选择的区域太小，请重新选择")
+                    return
+                try:
+                    region = overlay.normalize_region(start_abs[0], end_abs)
+                    bound_window = self._get_bound_window()
+                    if bound_window:
+                        from bt_utils.coordinate import CoordinateConverter
+                        region = CoordinateConverter.screen_region_to_window(region, bound_window)
+                    self.var.set(f"{region[0]},{region[1]},{region[2]},{region[3]}")
+                    self.on_change(self.key, list(region))
+                finally:
+                    overlay.close()
+
             def on_mouse_down(event):
-                magnifier.hide()
-                magnifier_shown[0] = False
-                start_x_abs[0] = event.x_root
-                start_y_abs[0] = event.y_root
-                start_x_rel[0] = event.x_root - min_x
-                start_y_rel[0] = event.y_root - min_y
+                overlay.hide_magnifier()
+                start_abs[0] = (event.x_root, event.y_root)
                 rect[0] = None
-            
+
             def on_mouse_drag(event):
-                if not magnifier_shown[0]:
-                    magnifier.show(event.x_root, event.y_root)
-                    magnifier_shown[0] = True
-                else:
-                    magnifier.update(event.x_root, event.y_root)
-                current_x_rel = event.x_root - min_x
-                current_y_rel = event.y_root - min_y
+                overlay.track_magnifier(event)
+                if start_abs[0] is None:
+                    return
                 if rect[0]:
-                    canvas.delete(rect[0])
-                rect[0] = canvas.create_rectangle(
-                    start_x_rel[0], start_y_rel[0], current_x_rel, current_y_rel,
+                    overlay.canvas.delete(rect[0])
+                rect[0] = overlay.canvas.create_rectangle(
+                    start_abs[0][0] - overlay.min_x, start_abs[0][1] - overlay.min_y,
+                    event.x_root - overlay.min_x, event.y_root - overlay.min_y,
                     outline="#000000", width=2, fill=""
                 )
-            
-            def on_mouse_up(event):
-                magnifier.hide()
-                magnifier_shown[0] = False
-                end_x_abs = event.x_root
-                end_y_abs = event.y_root
-                
-                if abs(end_x_abs - start_x_abs[0]) < 3 or abs(end_y_abs - start_y_abs[0]) < 3:
-                    messagebox.showwarning("警告", "选择的区域太小，请重新选择")
-                    select_window.destroy()
-                    self.app.deiconify()
-                    return
-                
-                region = (
-                    min(start_x_abs[0], end_x_abs),
-                    min(start_y_abs[0], end_y_abs),
-                    max(start_x_abs[0], end_x_abs),
-                    max(start_y_abs[0], end_y_abs)
-                )
 
-                bound_window = self._get_bound_window()
-                if bound_window:
-                    from bt_utils.coordinate import CoordinateConverter
-                    original_region = region
-                    region = CoordinateConverter.screen_region_to_window(region, bound_window)
-                    LogManager.debug_print(f"[DEBUG] RegionField: 坐标转换 屏幕绝对{original_region} -> 窗口相对{region}, hwnd={bound_window}")
-                else:
-                    LogManager.debug_print(f"[DEBUG] RegionField: 未绑定窗口, 使用屏幕绝对坐标{region}")
-
-                self.var.set(f"{region[0]},{region[1]},{region[2]},{region[3]}")
-                self.on_change(self.key, list(region))
-
-                select_window.destroy()
-                self.app.deiconify()
-
-            def on_escape(e):
-                magnifier.hide()
-                magnifier_shown[0] = False
-                select_window.destroy()
-                self.app.deiconify()
-
-            canvas.bind("<Motion>", on_mouse_move)
+            canvas = overlay.canvas
+            canvas.bind("<Motion>", overlay.track_magnifier)
             canvas.bind("<Button-1>", on_mouse_down)
             canvas.bind("<B1-Motion>", on_mouse_drag)
             canvas.bind("<ButtonRelease-1>", on_mouse_up)
-            select_window.bind("<Escape>", on_escape)
-            select_window.focus_set()
-            select_window.grab_set()
-
         except ImportError:
-            self.app.deiconify()
+            overlay.close()
             messagebox.showerror("错误", "screeninfo库未安装，无法支持区域选择。\n请运行 'pip install screeninfo' 安装该库。")
         except Exception as e:
-            self.app.deiconify()
+            overlay.close()
             messagebox.showerror("错误", f"区域选择失败: {str(e)}")
 
     def _get_bound_window(self):
@@ -1416,114 +1568,59 @@ class ScreenshotField(FieldWidget):
             messagebox.showerror("错误", f"截图失败: {str(e)}")
     
     def _start_screenshot_selection(self):
-        import time
-        from bt_utils.magnifier import MagnifierWindow
-        
+        overlay = _SelectionOverlay(
+            self.app, alpha=0.3, cursor="cross", bg=self._dark_colors['primary']
+        )
         try:
-            import screeninfo
-            
-            self.app.iconify()
-            
-            time.sleep(0.2)
-            
-            monitors = screeninfo.get_monitors()
-            min_x = min(monitor.x for monitor in monitors)
-            min_y = min(monitor.y for monitor in monitors)
-            max_x = max(monitor.x + monitor.width for monitor in monitors)
-            max_y = max(monitor.y + monitor.height for monitor in monitors)
-            
-            select_window = tk.Toplevel(self.app)
-            select_window.geometry(f"{max_x - min_x}x{max_y - min_y}+{min_x}+{min_y}")
-            select_window.overrideredirect(True)
-            select_window.attributes("-alpha", 0.3)
-            select_window.attributes("-topmost", True)
-            select_window.configure(cursor="cross", bg=self._dark_colors['primary'])
-            
-            canvas = tk.Canvas(select_window, bg=self._dark_colors['primary'], highlightthickness=0)
-            canvas.pack(fill=tk.BOTH, expand=True)
-            
-            start_x_abs = [0]
-            start_y_abs = [0]
-            start_x_rel = [0]
-            start_y_rel = [0]
+            overlay.open()
+
+            start_abs = [None]
             rect = [None]
-            
-            magnifier = MagnifierWindow(zoom_factor=4, size=150)
-            magnifier_shown = [False]
-            
-            def on_mouse_move(event):
-                if not magnifier_shown[0]:
-                    magnifier.show(event.x_root, event.y_root)
-                    magnifier_shown[0] = True
-                else:
-                    magnifier.update(event.x_root, event.y_root)
-            
-            def on_mouse_down(event):
-                magnifier.hide()
-                magnifier_shown[0] = False
-                start_x_abs[0] = event.x_root
-                start_y_abs[0] = event.y_root
-                start_x_rel[0] = event.x_root - min_x
-                start_y_rel[0] = event.y_root - min_y
-                rect[0] = None
-            
-            def on_mouse_drag(event):
-                if not magnifier_shown[0]:
-                    magnifier.show(event.x_root, event.y_root)
-                    magnifier_shown[0] = True
-                else:
-                    magnifier.update(event.x_root, event.y_root)
-                current_x_rel = event.x_root - min_x
-                current_y_rel = event.y_root - min_y
-                if rect[0]:
-                    canvas.delete(rect[0])
-                rect[0] = canvas.create_rectangle(
-                    start_x_rel[0], start_y_rel[0], current_x_rel, current_y_rel,
-                    outline="#000000", width=2, fill=""
-                )
-            
+
             def on_mouse_up(event):
-                magnifier.hide()
-                magnifier_shown[0] = False
-                end_x_abs = event.x_root
-                end_y_abs = event.y_root
-                
-                select_window.destroy()
-                
-                if abs(end_x_abs - start_x_abs[0]) < 3 or abs(end_y_abs - start_y_abs[0]) < 3:
-                    self.app.deiconify()
+                end_abs = (event.x_root, event.y_root)
+                if overlay.is_too_small(start_abs[0], end_abs):
+                    overlay.close()
                     messagebox.showwarning("警告", "选择的区域太小，请重新选择")
                     return
-                
-                region = (
-                    min(start_x_abs[0], end_x_abs),
-                    min(start_y_abs[0], end_y_abs),
-                    max(start_x_abs[0], end_x_abs),
-                    max(start_y_abs[0], end_y_abs)
+                try:
+                    # 先销毁遮罩但保持主窗口最小化，避免主窗口出现在截图中；
+                    # 截图回调在截屏完成后再自行恢复主窗口。
+                    overlay.close(deiconify=False)
+                    region = overlay.normalize_region(start_abs[0], end_abs)
+                    callback = getattr(self.app, '_screenshot_callback', None)
+                    if callable(callback):
+                        callback(region)
+                finally:
+                    self.app.deiconify()
+
+            def on_mouse_down(event):
+                overlay.hide_magnifier()
+                start_abs[0] = (event.x_root, event.y_root)
+                rect[0] = None
+
+            def on_mouse_drag(event):
+                overlay.track_magnifier(event)
+                if start_abs[0] is None:
+                    return
+                if rect[0]:
+                    overlay.canvas.delete(rect[0])
+                rect[0] = overlay.canvas.create_rectangle(
+                    start_abs[0][0] - overlay.min_x, start_abs[0][1] - overlay.min_y,
+                    event.x_root - overlay.min_x, event.y_root - overlay.min_y,
+                    outline="#000000", width=2, fill=""
                 )
-                
-                if hasattr(self.app, '_screenshot_callback') and callable(self.app._screenshot_callback):
-                    self.app._screenshot_callback(region)
-            
-            def on_escape(e):
-                magnifier.hide()
-                magnifier_shown[0] = False
-                select_window.destroy()
-                self.app.deiconify()
-            
-            canvas.bind("<Motion>", on_mouse_move)
+
+            canvas = overlay.canvas
+            canvas.bind("<Motion>", overlay.track_magnifier)
             canvas.bind("<Button-1>", on_mouse_down)
             canvas.bind("<B1-Motion>", on_mouse_drag)
             canvas.bind("<ButtonRelease-1>", on_mouse_up)
-            select_window.bind("<Escape>", on_escape)
-            select_window.focus_set()
-            select_window.grab_set()
-            
         except ImportError:
-            self.app.deiconify()
+            overlay.close()
             messagebox.showerror("错误", "screeninfo库未安装，无法支持多显示器选择。\n请运行 'pip install screeninfo' 安装该库。")
         except Exception as e:
-            self.app.deiconify()
+            overlay.close()
             messagebox.showerror("错误", f"区域选择失败: {str(e)}")
     
     def _save_screenshot(self, region):
@@ -1783,88 +1880,43 @@ class PositionField(FieldWidget):
             pass
     
     def _pick_position(self):
-        import time
-        from bt_utils.magnifier import MagnifierWindow
-        
+        overlay = _SelectionOverlay(
+            self.app, alpha=0.2, cursor="crosshair",
+            bg=self._dark_colors['primary'], use_canvas=False
+        )
         try:
-            import screeninfo
-            
-            self.app.iconify()
-            
-            time.sleep(0.2)
-            
-            monitors = screeninfo.get_monitors()
-            min_x = min(monitor.x for monitor in monitors)
-            min_y = min(monitor.y for monitor in monitors)
-            max_x = max(monitor.x + monitor.width for monitor in monitors)
-            max_y = max(monitor.y + monitor.height for monitor in monitors)
-            
-            select_window = tk.Toplevel(self.app)
-            select_window.geometry(f"{max_x - min_x}x{max_y - min_y}+{min_x}+{min_y}")
-            select_window.overrideredirect(True)
-            select_window.attributes("-alpha", 0.2)
-            select_window.attributes("-topmost", True)
-            select_window.configure(cursor="crosshair", bg=self._dark_colors['primary'])
-            
+            overlay.open()
+
             label = tk.Label(
-                select_window, 
-                text="点击选择位置", 
-                font=("Microsoft YaHei", 24), 
-                bg=self._dark_colors['primary'], 
+                overlay.window,
+                text="点击选择位置",
+                font=("Microsoft YaHei", 24),
+                bg=self._dark_colors['primary'],
                 fg="#FFFFFF"
             )
             label.place(relx=0.5, rely=0.5, anchor="center")
-            
-            magnifier = MagnifierWindow(zoom_factor=4, size=150)
-            magnifier_shown = [False]
-            
-            def on_mouse_move(event):
-                if not magnifier_shown[0]:
-                    magnifier.show(event.x_root, event.y_root)
-                    magnifier_shown[0] = True
-                else:
-                    magnifier.update(event.x_root, event.y_root)
-            
+
             def on_click(event):
-                magnifier.hide()
-                magnifier_shown[0] = False
-                x, y = event.x_root, event.y_root
-                
-                bound_window = self._get_bound_window()
-                if bound_window:
-                    from bt_utils.coordinate import CoordinateConverter
-                    original_pos = (x, y)
-                    converted = CoordinateConverter.absolute_to_client(x, y, bound_window)
-                    if converted:
-                        x, y = converted
-                        LogManager.debug_print(f"[DEBUG] PositionField: 坐标转换 屏幕绝对{original_pos} -> 窗口相对{(x, y)}, hwnd={bound_window}")
-                    else:
-                        LogManager.debug_print(f"[DEBUG] PositionField: 坐标转换失败, 使用屏幕绝对坐标{(x, y)}")
-                else:
-                    LogManager.debug_print(f"[DEBUG] PositionField: 未绑定窗口, 使用屏幕绝对坐标{(x, y)}")
-                
-                self.var.set(f"{x}, {y}")
-                self.on_change(self.key, [x, y])
-                select_window.destroy()
-                self.app.deiconify()
-            
-            def on_escape(e):
-                magnifier.hide()
-                magnifier_shown[0] = False
-                select_window.destroy()
-                self.app.deiconify()
-            
-            select_window.bind("<Motion>", on_mouse_move)
-            select_window.bind("<Button-1>", on_click)
-            select_window.bind("<Escape>", on_escape)
-            select_window.focus_set()
-            select_window.grab_set()
-            
+                try:
+                    x, y = event.x_root, event.y_root
+                    bound_window = self._get_bound_window()
+                    if bound_window:
+                        from bt_utils.coordinate import CoordinateConverter
+                        converted = CoordinateConverter.absolute_to_client(x, y, bound_window)
+                        if converted:
+                            x, y = converted
+                    self.var.set(f"{x}, {y}")
+                    self.on_change(self.key, [x, y])
+                finally:
+                    overlay.close()
+
+            overlay.window.bind("<Motion>", overlay.track_magnifier)
+            overlay.window.bind("<Button-1>", on_click)
         except ImportError:
-            self.app.deiconify()
+            overlay.close()
             messagebox.showerror("错误", "screeninfo库未安装，无法支持位置选择。\n请运行 'pip install screeninfo' 安装该库。")
         except Exception as e:
-            self.app.deiconify()
+            overlay.close()
             messagebox.showerror("错误", f"位置选择失败: {str(e)}")
     
     def set_value(self, value: Any):
@@ -1950,80 +2002,45 @@ class OffsetField(FieldWidget):
             pass
     
     def _measure_offset(self):
-        import time
-        from bt_utils.magnifier import MagnifierWindow
-        
+        overlay = _SelectionOverlay(
+            self.app, alpha=0.2, cursor="crosshair",
+            bg=self._dark_colors['primary'], use_canvas=False
+        )
         try:
-            import screeninfo
-            
-            self.app.iconify()
-            time.sleep(0.2)
-            
-            monitors = screeninfo.get_monitors()
-            min_x = min(monitor.x for monitor in monitors)
-            min_y = min(monitor.y for monitor in monitors)
-            max_x = max(monitor.x + monitor.width for monitor in monitors)
-            max_y = max(monitor.y + monitor.height for monitor in monitors)
-            
-            select_window = tk.Toplevel(self.app)
-            select_window.geometry(f"{max_x - min_x}x{max_y - min_y}+{min_x}+{min_y}")
-            select_window.overrideredirect(True)
-            select_window.attributes("-alpha", 0.2)
-            select_window.attributes("-topmost", True)
-            select_window.configure(cursor="crosshair", bg=self._dark_colors['primary'])
-            
+            overlay.open()
+
             label = tk.Label(
-                select_window,
+                overlay.window,
                 text="第一步：点击参考点（检测目标位置）",
                 font=("Microsoft YaHei", 24),
                 bg=self._dark_colors['primary'],
                 fg="#FFFFFF"
             )
             label.place(relx=0.5, rely=0.5, anchor="center")
-            
-            magnifier = MagnifierWindow(zoom_factor=4, size=150)
-            magnifier_shown = [False]
+
             reference_point = [None]
-            
-            def on_mouse_move(event):
-                if not magnifier_shown[0]:
-                    magnifier.show(event.x_root, event.y_root)
-                    magnifier_shown[0] = True
-                else:
-                    magnifier.update(event.x_root, event.y_root)
-            
+
             def on_click(event):
                 if reference_point[0] is None:
                     reference_point[0] = (event.x_root, event.y_root)
                     label.config(text="第二步：点击目标点（实际操作位置）")
                 else:
-                    magnifier.hide()
-                    magnifier_shown[0] = False
-                    target_point = (event.x_root, event.y_root)
-                    offset_x = target_point[0] - reference_point[0][0]
-                    offset_y = target_point[1] - reference_point[0][1]
-                    self.var.set(f"{offset_x}, {offset_y}")
-                    self.on_change(self.key, [offset_x, offset_y])
-                    select_window.destroy()
-                    self.app.deiconify()
-            
-            def on_escape(e):
-                magnifier.hide()
-                magnifier_shown[0] = False
-                select_window.destroy()
-                self.app.deiconify()
-            
-            select_window.bind("<Motion>", on_mouse_move)
-            select_window.bind("<Button-1>", on_click)
-            select_window.bind("<Escape>", on_escape)
-            select_window.focus_set()
-            select_window.grab_set()
-            
+                    try:
+                        target_point = (event.x_root, event.y_root)
+                        offset_x = target_point[0] - reference_point[0][0]
+                        offset_y = target_point[1] - reference_point[0][1]
+                        self.var.set(f"{offset_x}, {offset_y}")
+                        self.on_change(self.key, [offset_x, offset_y])
+                    finally:
+                        overlay.close()
+
+            overlay.window.bind("<Motion>", overlay.track_magnifier)
+            overlay.window.bind("<Button-1>", on_click)
         except ImportError:
-            self.app.deiconify()
+            overlay.close()
             messagebox.showerror("错误", "screeninfo库未安装，无法支持偏移测量。\n请运行 'pip install screeninfo' 安装该库。")
         except Exception as e:
-            self.app.deiconify()
+            overlay.close()
             messagebox.showerror("错误", f"偏移测量失败: {str(e)}")
     
     def set_value(self, value: Any):
@@ -2094,35 +2111,13 @@ class RegionOffsetField(FieldWidget):
             pass
 
     def _measure_region_offset(self):
-        import time
+        overlay = _SelectionOverlay(
+            self.app, alpha=0.3, cursor="crosshair", bg=self._dark_colors['primary']
+        )
         try:
-            from bt_utils.magnifier import MagnifierWindow
-        except ImportError:
-            MagnifierWindow = None
+            overlay.open()
 
-        try:
-            import screeninfo
-
-            self.app.iconify()
-            time.sleep(0.2)
-
-            monitors = screeninfo.get_monitors()
-            min_x = min(m.x for m in monitors)
-            min_y = min(m.y for m in monitors)
-            max_x = max(m.x + m.width for m in monitors)
-            max_y = max(m.y + m.height for m in monitors)
-
-            select_window = tk.Toplevel(self.app)
-            select_window.geometry(f"{max_x - min_x}x{max_y - min_y}+{min_x}+{min_y}")
-            select_window.overrideredirect(True)
-            select_window.attributes("-alpha", 0.3)
-            select_window.attributes("-topmost", True)
-            select_window.configure(cursor="crosshair")
-
-            canvas = tk.Canvas(select_window, bg=self._dark_colors['primary'],
-                               highlightthickness=0)
-            canvas.pack(fill=tk.BOTH, expand=True)
-
+            canvas = overlay.canvas
             label = tk.Label(
                 canvas,
                 text="第一步：点击锚点（参考位置）",
@@ -2130,101 +2125,69 @@ class RegionOffsetField(FieldWidget):
                 bg=self._dark_colors['primary'],
                 fg="#FFFFFF"
             )
-            canvas.create_window((max_x - min_x) // 2, (max_y - min_y) // 2, window=label)
+            canvas.create_window(
+                (overlay.max_x - overlay.min_x) // 2,
+                (overlay.max_y - overlay.min_y) // 2,
+                window=label
+            )
 
-            magnifier = MagnifierWindow(zoom_factor=4, size=150) if MagnifierWindow else None
-            magnifier_shown = [False]
             reference_point = [None]
             drag_start_abs = [None]
             drag_start_rel = [None]
             rect_id = [None]
 
-            def on_mouse_move(event):
-                if magnifier:
-                    if not magnifier_shown[0]:
-                        magnifier.show(event.x_root, event.y_root)
-                        magnifier_shown[0] = True
-                    else:
-                        magnifier.update(event.x_root, event.y_root)
-
             def on_click(event):
                 if reference_point[0] is None:
                     reference_point[0] = (event.x_root, event.y_root)
                     label.config(text="第二步：按住并拖拽选择区域范围")
-                    if magnifier:
-                        magnifier.hide()
-                        magnifier_shown[0] = False
+                    overlay.hide_magnifier()
                 else:
                     drag_start_abs[0] = (event.x_root, event.y_root)
-                    drag_start_rel[0] = (event.x_root - min_x, event.y_root - min_y)
+                    drag_start_rel[0] = (event.x_root - overlay.min_x, event.y_root - overlay.min_y)
                     rect_id[0] = None
 
             def on_drag(event):
-                if magnifier:
-                    if not magnifier_shown[0]:
-                        magnifier.show(event.x_root, event.y_root)
-                        magnifier_shown[0] = True
-                    else:
-                        magnifier.update(event.x_root, event.y_root)
+                overlay.track_magnifier(event)
                 if reference_point[0] and drag_start_rel[0]:
-                    current_x_rel = event.x_root - min_x
-                    current_y_rel = event.y_root - min_y
                     if rect_id[0]:
                         canvas.delete(rect_id[0])
                     rect_id[0] = canvas.create_rectangle(
                         drag_start_rel[0][0], drag_start_rel[0][1],
-                        current_x_rel, current_y_rel,
+                        event.x_root - overlay.min_x, event.y_root - overlay.min_y,
                         outline="#000000", width=2, fill=""
                     )
 
             def on_release(event):
-                if reference_point[0] and drag_start_abs[0]:
-                    if magnifier:
-                        magnifier.hide()
-                        magnifier_shown[0] = False
-
+                if not (reference_point[0] and drag_start_abs[0]):
+                    return
+                end_abs = (event.x_root, event.y_root)
+                # 与 RegionField 行为对齐：选区过小时结束选择并提示，而非静默重置
+                if overlay.is_too_small(drag_start_abs[0], end_abs):
+                    overlay.close()
+                    messagebox.showwarning("警告", "选择的区域太小，请重新选择")
+                    return
+                try:
                     rx, ry = reference_point[0]
                     sx, sy = drag_start_abs[0]
-                    ex, ey = event.x_root, event.y_root
-
-                    if abs(ex - sx) < 3 or abs(ey - sy) < 3:
-                        drag_start_abs[0] = None
-                        drag_start_rel[0] = None
-                        if rect_id[0]:
-                            canvas.delete(rect_id[0])
-                            rect_id[0] = None
-                        return
-
+                    ex, ey = end_abs
                     offset_x1 = min(sx, ex) - rx
                     offset_y1 = min(sy, ey) - ry
                     offset_x2 = max(sx, ex) - rx
                     offset_y2 = max(sy, ey) - ry
-
                     self.var.set(f"{offset_x1}, {offset_y1}, {offset_x2}, {offset_y2}")
                     self.on_change(self.key, [offset_x1, offset_y1, offset_x2, offset_y2])
-                    select_window.destroy()
-                    self.app.deiconify()
+                finally:
+                    overlay.close()
 
-            def on_escape(e):
-                if magnifier:
-                    magnifier.hide()
-                    magnifier_shown[0] = False
-                select_window.destroy()
-                self.app.deiconify()
-
-            canvas.bind("<Motion>", on_mouse_move)
+            canvas.bind("<Motion>", overlay.track_magnifier)
             canvas.bind("<Button-1>", on_click)
             canvas.bind("<B1-Motion>", on_drag)
             canvas.bind("<ButtonRelease-1>", on_release)
-            canvas.bind("<Escape>", on_escape)
-            canvas.focus_set()
-            canvas.grab_set()
-
         except ImportError:
-            self.app.deiconify()
+            overlay.close()
             messagebox.showerror("错误", "screeninfo库未安装，无法支持区域偏移测量。")
         except Exception as e:
-            self.app.deiconify()
+            overlay.close()
             messagebox.showerror("错误", f"区域偏移测量失败: {str(e)}")
 
     def set_value(self, value):
@@ -2261,7 +2224,6 @@ class WindowSelectField(FieldWidget):
         input_frame.pack(fill="x")
 
         self.var = tk.StringVar(value="")
-        LogManager.debug_print(f"[DEBUG] WindowSelectField._create_widget: 初始化 var=''")
 
         self._refresh_window_list()
 
@@ -2297,10 +2259,7 @@ class WindowSelectField(FieldWidget):
         self.combobox.pack(side="left", fill="x", expand=True)
 
     def _on_window_selected(self, choice: str):
-        LogManager.debug_print(f"[DEBUG] WindowSelectField._on_window_selected: choice='{choice}'")
-        LogManager.debug_print(f"[DEBUG] WindowSelectField._on_window_selected: 设置前 var='{self.var.get()}'")
         self.var.set(choice)
-        LogManager.debug_print(f"[DEBUG] WindowSelectField._on_window_selected: 设置后 var='{self.var.get()}'")
         self.on_change(self.key, choice)
         if choice in self._window_hwnd_map:
             hwnd = self._window_hwnd_map[choice]
@@ -2309,27 +2268,21 @@ class WindowSelectField(FieldWidget):
                 self.on_change("bind_window", True)
                 if self._update_other_field:
                     self._update_other_field("bind_window", True)
-                LogManager.debug_print(f"[DEBUG] WindowSelectField: 选择窗口 '{choice}', HWND={hwnd}, 已设置 bind_window=True")
         if choice in self._window_pids:
             pid = self._window_pids[choice]
             if pid:
                 self.on_change("window_pid", pid)
-        else:
-            LogManager.debug_print(f"[DEBUG] WindowSelectField: choice='{choice}' 不在映射中")
 
     def _clear_selection(self):
-        LogManager.debug_print(f"[DEBUG] WindowSelectField._clear_selection: 清空前 var='{self.var.get()}'")
         self.var.set("")
         self.on_change(self.key, "")
         self.on_change("window_pid", 0)
         self.on_change("window_hwnd", 0)
-        LogManager.debug_print(f"[DEBUG] WindowSelectField: 清空窗口选择")
 
     def _refresh_window_list(self):
         from bt_utils.window_manager import WindowManager
         
         current_value = self.var.get() if hasattr(self, 'var') else ""
-        LogManager.debug_print(f"[DEBUG] WindowSelectField._refresh_window_list: 刷新前 var='{current_value}'")
         
         windows = WindowManager.enum_all_windows()
         
@@ -2351,23 +2304,18 @@ class WindowSelectField(FieldWidget):
             if pid:
                 self._window_pids[display_title] = pid
         
-        LogManager.debug_print(f"[DEBUG] WindowSelectField._refresh_window_list: 窗口数量={len(self._window_titles)}")
         
         if hasattr(self, 'combobox'):
             self.combobox.configure(values=self._window_titles)
             if current_value and current_value in self._window_titles:
                 self.var.set(current_value)
-                LogManager.debug_print(f"[DEBUG] WindowSelectField._refresh_window_list: 恢复 var='{current_value}'")
 
     def set_value(self, value: Any):
-        LogManager.debug_print(f"[DEBUG] WindowSelectField.set_value: value='{value}'")
         if value and hasattr(self, 'combobox'):
             self.var.set(str(value))
-            LogManager.debug_print(f"[DEBUG] WindowSelectField.set_value: 设置后 var='{self.var.get()}'")
 
     def get_value(self) -> Any:
         value = self.var.get()
-        LogManager.debug_print(f"[DEBUG] WindowSelectField.get_value: 返回 '{value}'")
         return value
 
 
@@ -2912,7 +2860,7 @@ class PropertyPanel(ctk.CTkFrame):
         empty_icon = ctk.CTkLabel(
             empty_frame,
             text="◇",
-            font=("Arial", 32),
+            font=Theme.get_canvas_font(32),
             text_color=self._dark_colors['border']
         )
         empty_icon.pack(pady=(Theme.DIMENSIONS['spacing_xl'], Theme.DIMENSIONS['spacing_md']))
@@ -2935,6 +2883,9 @@ class PropertyPanel(ctk.CTkFrame):
         Args:
             node_data: 新节点的数据
         """
+        # 丢弃上一节点尚未创建的异步区块，避免用旧 config 覆盖新内容
+        self._async_load_queue.clear()
+
         config_data = node_data.get("config", {})
 
         # 更新基本信息字段
@@ -2966,6 +2917,9 @@ class PropertyPanel(ctk.CTkFrame):
                 widget.set_value(display_value)
                 self._update_single_field_visibility(key, field)
 
+        if self.current_node_type == "ImageConditionNode":
+            self._refresh_thumbnail(config_data.get("template_path", ""))
+
         self._is_loading = False
 
     def _clear_content(self):
@@ -2977,6 +2931,8 @@ class PropertyPanel(ctk.CTkFrame):
         self._hidden_values.clear()
         self._async_load_queue.clear()
         self._last_node_type = None
+        self._thumbnail_image = None
+        self._thumbnail_path = ""
     
     def save_and_clear(self):
         self.current_node_id = None
@@ -3033,6 +2989,8 @@ class PropertyPanel(ctk.CTkFrame):
                 for field in field_list:
                     value = config_data.get(field["key"]) if isinstance(field, dict) and "key" in field else config_data.get(field.get("key"))
                     async_steps.append(("config_field", field, value))
+                    if node_type == "ImageConditionNode" and field.get("key") == "template_path":
+                        async_steps.append(("thumbnail_section", node_type, config_data))
 
             config = node_data.get("config", {})
             if node_type == "SubtreeNode" and isinstance(config, dict) and "_aut_parameter_file" in config:
@@ -3082,6 +3040,8 @@ class PropertyPanel(ctk.CTkFrame):
                     self._create_aut_param_section(data)
                 elif step_type == "preview_section":
                     self._create_preview_section(data, extra)
+                elif step_type == "thumbnail_section":
+                    self._create_thumbnail_section(data, extra)
                 elif step_type == "decorator_section":
                     self._create_section_title("装饰参数")
                     self.decorator_fields_frame = ctk.CTkFrame(self.content_frame, fg_color="transparent")
@@ -3123,7 +3083,72 @@ class PropertyPanel(ctk.CTkFrame):
         self._preview_image_path = None
         self.view_image_btn.pack(side="left", padx=(0, Theme.DIMENSIONS['spacing_sm']))
         self.view_image_btn.pack_forget()
-    
+
+    def _create_thumbnail_section(self, _node_type: str, config: Dict[str, Any]):
+        # 缩略图作为模板路径的附属信息，插在配置字段之间（模板路径之后、匹配阈值之前）
+        parent = getattr(self, "config_fields_frame", None) or self.content_frame
+        self._create_section_title("模板预览", parent=parent)
+
+        frame = ctk.CTkFrame(
+            parent,
+            fg_color=self._dark_colors['bg_tertiary'],
+            corner_radius=Theme.DIMENSIONS['button_corner_radius'],
+        )
+        frame.pack(fill="x", pady=(0, Theme.DIMENSIONS['spacing_sm']))
+
+        self._thumbnail_frame = frame
+        # CTkLabel 无法用 image=None 清除旧图，使用 1x1 透明图占位
+        if getattr(self, "_thumbnail_placeholder", None) is None:
+            self._thumbnail_placeholder = ctk.CTkImage(
+                light_image=Image.new("RGBA", (1, 1), (0, 0, 0, 0)),
+                size=(1, 1),
+            )
+        self._thumbnail_label = ctk.CTkLabel(
+            frame,
+            text="未选择模板图片",
+            font=Theme.get_font('xs'),
+            text_color=self._dark_colors['text_muted'],
+            height=Theme.DIMENSIONS['thumbnail_height'],
+            cursor="hand2",
+        )
+        self._thumbnail_label.pack(
+            padx=Theme.DIMENSIONS['spacing_sm'],
+            pady=Theme.DIMENSIONS['spacing_sm'],
+        )
+        self._thumbnail_label.bind("<Button-1>", lambda e: self._open_thumbnail_file())
+        self._thumbnail_path = ""
+        self._refresh_thumbnail(config.get("template_path", ""))
+
+    def _refresh_thumbnail(self, raw_path: str):
+        label = getattr(self, "_thumbnail_label", None)
+        if label is None or not label.winfo_exists():
+            return
+
+        from .thumbnail import load_thumbnail, resolve_resource_path
+
+        project_root = None
+        if self.app and hasattr(self.app, 'behavior_tree'):
+            project_root = getattr(self.app.behavior_tree, 'project_root', None)
+
+        path = resolve_resource_path(str(raw_path or ""), project_root)
+        self._thumbnail_path = path
+        img, size = load_thumbnail(path)
+        if img is None:
+            self._thumbnail_image = None
+            label.configure(
+                image=self._thumbnail_placeholder,
+                text="未找到模板图片" if raw_path else "未选择模板图片",
+            )
+            return
+
+        ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=size)
+        self._thumbnail_image = ctk_img  # 防 GC
+        label.configure(image=ctk_img, text="")
+
+    def _open_thumbnail_file(self):
+        if self._thumbnail_path and os.path.isfile(self._thumbnail_path):
+            os.startfile(self._thumbnail_path)
+
     def _on_preview_click(self, node_type: str):
         from bt_utils.log_manager import LogManager
 
@@ -3173,11 +3198,10 @@ class PropertyPanel(ctk.CTkFrame):
     def _get_preview_images_dir(self) -> str:
         if self.app and hasattr(self.app, 'behavior_tree'):
             editor = self.app.behavior_tree
-            if hasattr(editor, 'project_root') and editor.project_root:
-                images_dir = os.path.join(editor.project_root, "images")
-                if not os.path.exists(images_dir):
-                    os.makedirs(images_dir)
-                return images_dir
+            if getattr(editor, 'project_root', None):
+                preview_dir = os.path.join(editor.project_root, "cache", "preview")
+                os.makedirs(preview_dir, exist_ok=True)
+                return preview_dir
         return None
     
     def _cleanup_old_preview_images(self):
@@ -3354,8 +3378,8 @@ class PropertyPanel(ctk.CTkFrame):
         
         return {"success": success, "image_path": image_path}
     
-    def _create_section_title(self, title: str):
-        section_frame = ctk.CTkFrame(self.content_frame, fg_color="transparent")
+    def _create_section_title(self, title: str, parent=None):
+        section_frame = ctk.CTkFrame(parent or self.content_frame, fg_color="transparent")
         section_frame.pack(fill="x", pady=(Theme.DIMENSIONS['spacing_lg'], Theme.DIMENSIONS['spacing_sm']))
         
         section_label = ctk.CTkLabel(
@@ -3471,6 +3495,10 @@ class PropertyPanel(ctk.CTkFrame):
             field_widget = RegionOffsetField(container, label, key, self._on_field_change, self.app)
         elif field_type == "window_select":
             field_widget = WindowSelectField(container, label, key, self._on_field_change, self.app, self._update_widget_value)
+        elif field_type == "window_size":
+            field_widget = WindowSizeField(
+                container, label, key, self._on_field_change, self._read_current_window_size
+            )
         elif field_type == "script_convert":
             field_widget = ScriptConvertField(container, label, key, self._on_field_change, self.app)
         elif field_type == "text_list":
@@ -3505,8 +3533,7 @@ class PropertyPanel(ctk.CTkFrame):
             return
 
         try:
-            with open(param_file, "r", encoding="utf-8") as f:
-                aut_params = json.load(f)
+            aut_params = load_json(param_file)
         except Exception:
             return
 
@@ -3582,6 +3609,45 @@ class PropertyPanel(ctk.CTkFrame):
 
                 self._create_field(field_def, value, group_frame)
 
+    def _read_current_window_size(self, widget):
+        """读取当前绑定窗口的实际尺寸并写回尺寸输入框。"""
+        from bt_utils.window_manager import WindowManager
+
+        title = ""
+        if "window_title" in self.widgets:
+            title = str(self.widgets["window_title"].get_value() or "").strip()
+        try:
+            hwnd = int(self._hidden_values.get("window_hwnd", 0) or 0)
+            pid = int(self._hidden_values.get("window_pid", 0) or 0)
+        except (TypeError, ValueError):
+            hwnd, pid = 0, 0
+
+        found, _method = WindowManager.find_window_smart_with_hwnd(
+            hwnd=hwnd,
+            pid=pid or None,
+            title_keyword=title,
+        )
+        if not found:
+            messagebox.showwarning(
+                "读取窗口尺寸",
+                "未找到目标窗口，请先选择窗口标题，或运行一次行为树以记录窗口句柄。",
+            )
+            return
+
+        size = WindowManager.get_window_size(found)
+        if not size:
+            messagebox.showwarning(
+                "读取窗口尺寸",
+                "无法读取窗口尺寸，窗口可能已关闭或处于最小化状态。",
+            )
+            return
+
+        text = WindowManager.format_window_size(size)
+        widget.set_value(text)
+        self._on_field_change(widget.key, text)
+        if found != hwnd:
+            self._on_field_change("window_hwnd", found)
+
     def _on_field_change(self, key: str, value: Any):
         if self._is_loading:
             return
@@ -3598,6 +3664,9 @@ class PropertyPanel(ctk.CTkFrame):
                 self.on_change(self.current_node_id, set_marker, True)
 
         self._update_dependent_fields_visibility(key)
+
+        if key == "template_path" and self.current_node_type == "ImageConditionNode":
+            self._refresh_thumbnail(value)
     
     def _update_widget_value(self, key: str, value: Any):
         if key in self.widgets:

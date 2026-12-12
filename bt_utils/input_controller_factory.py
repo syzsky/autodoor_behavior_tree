@@ -114,56 +114,31 @@ class PyAutoGUIInput(BaseInputController):
         """鼠标点击"""
         import pyautogui
         from bt_utils.log_manager import LogManager
-        
-        LogManager.run_log(f"[PYAUTO] mouse_click: === 开始 === button={button}, action={action}, duration={duration}, position={position}")
-        
-        start_time = time.time()
+
         self._set_simulating(True)
         try:
             if position:
-                LogManager.run_log(f"[PYAUTO] mouse_click: 执行 moveTo({position[0]}, {position[1]})")
-                move_start = time.time()
                 pyautogui.moveTo(position[0], position[1])
-                move_elapsed_ms = (time.time() - move_start) * 1000
-                LogManager.run_log(f"[PYAUTO] mouse_click: moveTo 完成，耗时={move_elapsed_ms:.2f}ms")
-                
-                current_pos = pyautogui.position()
-                LogManager.run_log(f"[PYAUTO] mouse_click: 当前鼠标位置={current_pos}")
-            else:
-                LogManager.run_log(f"[PYAUTO] mouse_click: position=None，跳过 moveTo")
-            
-            LogManager.run_log(f"[PYAUTO] mouse_click: 执行 action={action}")
-            action_start = time.time()
-            
+
             if action == "press":
                 if duration > 0:
-                    LogManager.run_log(f"[PYAUTO] mouse_click: 执行 mouseDown + sleep({duration}ms) + mouseUp")
                     pyautogui.mouseDown(button=button)
                     time.sleep(duration / 1000.0)
                     pyautogui.mouseUp(button=button)
                 else:
-                    LogManager.run_log(f"[PYAUTO] mouse_click: 执行 click(button={button})")
                     pyautogui.click(button=button)
             elif action == "down":
-                LogManager.run_log(f"[PYAUTO] mouse_click: 执行 mouseDown(button={button})")
                 pyautogui.mouseDown(button=button)
             elif action == "up":
-                LogManager.run_log(f"[PYAUTO] mouse_click: 执行 mouseUp(button={button})")
                 pyautogui.mouseUp(button=button)
-            
-            action_elapsed_ms = (time.time() - action_start) * 1000
-            LogManager.run_log(f"[PYAUTO] mouse_click: action 完成，耗时={action_elapsed_ms:.2f}ms")
-            
+
         except Exception as e:
-            LogManager.run_log(f"[PYAUTO] mouse_click: 异常 - {type(e).__name__}: {e}")
+            LogManager.debug_print(f"[PYAUTO] mouse_click: 异常 - {type(e).__name__}: {e}")
             import traceback
-            LogManager.run_log(f"[PYAUTO] mouse_click: 异常堆栈:\n{traceback.format_exc()}")
+            LogManager.debug_print(f"[PYAUTO] mouse_click: 异常堆栈:\n{traceback.format_exc()}")
             raise
         finally:
             self._set_simulating(False)
-            
-        total_elapsed_ms = (time.time() - start_time) * 1000
-        LogManager.run_log(f"[PYAUTO] mouse_click: === 结束 === 总耗时={total_elapsed_ms:.2f}ms")
     
     def mouse_down(self, button: str = "left") -> None:
         """按下鼠标"""
@@ -191,12 +166,21 @@ class PyAutoGUIInput(BaseInputController):
         else:
             pyautogui.moveTo(position[0], position[1])
     
-    def mouse_scroll(self, amount: int, position: Tuple[int, int] = None) -> None:
-        """鼠标滚轮"""
+    def mouse_scroll(self, amount: int, position: Tuple[int, int] = None,
+                     horizontal: bool = False) -> None:
+        """鼠标滚轮（amount 单位为格，1 格 = 120 WHEEL_DELTA）"""
         import pyautogui
+        import ctypes
+
+        delta = int(round(amount)) * 120
+        if delta == 0:
+            return
         if position:
             pyautogui.moveTo(position[0], position[1])
-        pyautogui.scroll(amount)
+        if horizontal:
+            ctypes.windll.user32.mouse_event(0x01000, 0, 0, delta, 0)  # MOUSEEVENTF_HWHEEL
+        else:
+            pyautogui.scroll(delta)
 
 
 class DDInputWrapper(BaseInputController):
@@ -255,9 +239,10 @@ class DDInputWrapper(BaseInputController):
         """移动鼠标"""
         self._dd.mouse_move(position, relative)
     
-    def mouse_scroll(self, amount: int, position: Tuple[int, int] = None) -> None:
+    def mouse_scroll(self, amount: int, position: Tuple[int, int] = None,
+                     horizontal: bool = False) -> None:
         """鼠标滚轮"""
-        self._dd.mouse_scroll(amount, position)
+        self._dd.mouse_scroll(amount, position, horizontal)
 
 
 class InputController:
@@ -416,9 +401,10 @@ class InputController:
         if self._impl:
             self._impl.mouse_move(position, relative)
     
-    def mouse_scroll(self, amount: int, position: tuple = None) -> None:
+    def mouse_scroll(self, amount: int, position: tuple = None,
+                     horizontal: bool = False) -> None:
         if self._impl:
-            self._impl.mouse_scroll(amount, position)
+            self._impl.mouse_scroll(amount, position, horizontal)
     
     def move_to(self, x: int, y: int) -> None:
         self.mouse_move((x, y), relative=False)

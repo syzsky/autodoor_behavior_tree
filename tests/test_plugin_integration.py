@@ -52,24 +52,10 @@ def test_file_processor_plugin_starts():
     loader.stop_plugin("file_processor")
 
 
-def test_excel_automation_plugin_loads():
-    """测试 Excel 插件可加载（依赖 openpyxl）"""
-    pytest.importorskip("openpyxl")
-
-    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    plugin_dir = os.path.join(project_root, "plugins", "excel_automation")
-
-    if not os.path.isdir(plugin_dir):
-        pytest.skip("excel_automation 插件目录不存在")
-
-    loader = PluginLoader(PluginContext())
-    assert loader.load_plugin(plugin_dir), "插件加载失败"
-
-
 def test_all_plugins_discovered_via_scan():
-    """测试通过 scan 发现所有插件
+    """测试通过 scan 发现所有随仓库跟踪的插件
 
-    scan 只读取 plugin.json，不导入 openpyxl，因此两个插件都应被发现。
+    scan 只读取 plugin.json，不导入插件依赖，因此所有入库插件都应被发现。
     """
     project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     plugins_dir = os.path.join(project_root, "plugins")
@@ -82,7 +68,8 @@ def test_all_plugins_discovered_via_scan():
 
     names = [info.name for info in infos]
     assert "file_processor" in names
-    assert "excel_automation" in names
+    assert "uia_bridge" in names
+    assert "vlm_vision" in names
 
 
 def test_file_processor_node_info_registered():

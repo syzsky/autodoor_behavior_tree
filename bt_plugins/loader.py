@@ -11,12 +11,12 @@
 所有插件回调用 try/except 包裹，单个插件异常不影响主进程。
 """
 import importlib.util
-import json
 import os
 import sys
 import threading
 from typing import Dict, List, Optional, Type
 
+from bt_utils.json_io import load_json
 from .base import BasePlugin, PluginContext, PluginInfo
 
 
@@ -63,10 +63,9 @@ class PluginLoader:
     def _read_manifest(self, path: str) -> Optional[PluginInfo]:
         """读取 plugin.json 并返回 PluginInfo"""
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, json.JSONDecodeError) as e:
-            print(f"[PluginLoader] 读取插件清单失败 {path}: {e}")
+            data = load_json(path)
+        except (OSError, ValueError) as e:
+            print(f"[PluginLoader] 读取插件清单失败: {e}")
             return None
         # 校验必填字段
         required = ("name", "display_name", "version", "author", "description")
@@ -117,10 +116,9 @@ class PluginLoader:
 
             # 读取入口文件与类名（plugin.json 中的 entry/class 字段，不在 PluginInfo 中）
             try:
-                with open(manifest_path, "r", encoding="utf-8") as f:
-                    raw_manifest = json.load(f)
-            except (OSError, json.JSONDecodeError) as e:
-                print(f"[PluginLoader] 读取入口配置失败 {manifest_path}: {e}")
+                raw_manifest = load_json(manifest_path)
+            except (OSError, ValueError) as e:
+                print(f"[PluginLoader] 读取入口配置失败: {e}")
                 return False
             entry_file = raw_manifest.get("entry", "main.py")
             class_name = raw_manifest.get("class", "")
@@ -132,6 +130,22 @@ class PluginLoader:
             if not os.path.isfile(entry_path):
                 print(f"[PluginLoader] 入口文件不存在: {entry_path}")
                 return False
+
+            # 插件内部普遍使用绝对包导入，例如：
+            #     from plugins.vlm_vision.nodes import VLMLocateNode
+            # 开发版之所以能用，是因为 cwd 恰好是项目根且被加入 sys.path；
+            # 打包成 exe 后 cwd 是 exe 目录、且不在 sys.path 中，
+            # 于是报 "No module named 'plugins'"。
+            # 这里显式把 "plugins 所在目录的上一级" 加入 sys.path，
+            # 使 plugins 作为命名空间包（PEP 420，无需 __init__.py）可被解析，
+            # 开发版与打包版行为一致。
+            try:
+                _plugins_root = os.path.dirname(os.path.abspath(plugin_dir))
+                _import_root = os.path.dirname(_plugins_root)
+                if _import_root and _import_root not in sys.path:
+                    sys.path.insert(0, _import_root)
+            except Exception:
+                pass
 
             # 动态导入模块（spec_from_file_location 按文件路径加载，不依赖 sys.path）
             module_name = f"bt_plugin_{name}"
@@ -398,6 +412,45 @@ class PluginLoader:
         with self._lock:
             plugin = self._plugins.get(name)
             return plugin is not None and plugin._started
+
+    # ── 自动启动（持久化） ──
+
+    #: 记录插件是否在下次应用启动时自动启动的 settings 键（位于 plugins.{name} 下）
+    AUTOSTART_KEY = "autostart"
+
+    def set_autostart(self, name: str, enabled: bool) -> None:
+        """记录插件是否应在下次应用启动时自动启动
+
+        写入 settings 的 ``plugins.{name}.autostart``，由 SettingsManager 持久化到
+        config.json。settings 不可用（未注入或非 SettingsManager）时静默跳过，
+        不影响启停操作本身。
+        """
+        settings = getattr(self._context, "_settings", None)
+        if settings is None or not hasattr(settings, "set"):
+            return
+        try:
+            settings.set(f"plugins.{name}.{self.AUTOSTART_KEY}", bool(enabled))
+        except Exception as e:
+            print(f"[PluginLoader] 保存插件自动启动状态失败 {name}: {e}")
+
+    def is_autostart(self, name: str) -> bool:
+        """查询插件是否被标记为自动启动（默认 False）"""
+        settings = getattr(self._context, "_settings", None)
+        if settings is None or not hasattr(settings, "get"):
+            return False
+        return bool(settings.get(f"plugins.{name}.{self.AUTOSTART_KEY}", False))
+
+    def autostart_all(self) -> int:
+        """启动所有标记为自动启动的插件，返回成功启动的数量
+
+        用于 GUI 启动时恢复上次运行中被启动过的插件，避免每次手动点击"启动"。
+        """
+        count = 0
+        with self._lock:
+            for name in list(self._plugins.keys()):
+                if self.is_autostart(name) and self.start_plugin(name):
+                    count += 1
+        return count
 
     def get_registered_display_info(self) -> Dict[str, dict]:
         """返回所有已启动插件提供的节点显示信息

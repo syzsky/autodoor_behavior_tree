@@ -9,6 +9,7 @@ from tkinter import ttk, messagebox
 import webbrowser
 from datetime import datetime
 from typing import Optional, Dict, Any
+from bt_utils.json_io import load_json
 from bt_utils.log_manager import LogManager
 
 
@@ -25,8 +26,7 @@ def load_build_info():
     
     if os.path.exists(build_info_file):
         try:
-            with open(build_info_file, 'r', encoding='utf-8') as f:
-                return json.load(f)
+            return load_json(build_info_file)
         except Exception:
             pass
     
@@ -96,9 +96,10 @@ class BetaExpirationChecker:
             False: 未过期
         """
         try:
-            expire_date = datetime.strptime(self.EXPIRE_DATE, "%Y-%m-%d")
-            current_date = datetime.now()
-            
+            expire_date = datetime.strptime(self.EXPIRE_DATE, "%Y-%m-%d").date()
+            current_date = datetime.now().date()
+
+            # 按自然日比较：expire_date 当天仍可使用，次日才过期
             return current_date > expire_date
         except Exception as e:
             LogManager.debug_print(f"过期检查失败: {str(e)}")
@@ -128,9 +129,9 @@ class BetaExpirationChecker:
         frame.pack(fill=tk.BOTH, expand=True)
         
         ttk.Label(frame, text="⚠️ 测试版本已过期",
-                  font=('Arial', 14, 'bold')).pack(pady=(0, 15))
+                  font=('Microsoft YaHei', 14, 'bold')).pack(pady=(0, 15))
         
-        ttk.Label(frame, text=f"此测试版本已于 {self.EXPIRE_DATE} 过期").pack()
+        ttk.Label(frame, text=f"此测试版本有效期至 {self.EXPIRE_DATE}").pack()
         ttk.Label(frame, text="感谢您的测试！请下载最新版本继续使用。",
                   wraplength=350).pack(pady=(10, 15))
         
@@ -191,9 +192,8 @@ class VersionChecker:
         try:
             config_file = self._get_config_file_path()
             if os.path.exists(config_file):
-                with open(config_file, 'r', encoding='utf-8') as f:
-                    config = json.load(f)
-                    return config.get('update', {}).get('ignored_version')
+                config = load_json(config_file)
+                return config.get('update', {}).get('ignored_version')
         except Exception as e:
             LogManager.debug_print(f"加载已忽略版本失败: {str(e)}")
         return None
@@ -203,9 +203,8 @@ class VersionChecker:
         try:
             config_file = self._get_config_file_path()
             if os.path.exists(config_file):
-                with open(config_file, 'r', encoding='utf-8') as f:
-                    config = json.load(f)
-                    return config.get('update', {}).get('force_update_cache', {})
+                config = load_json(config_file)
+                return config.get('update', {}).get('force_update_cache', {})
         except Exception as e:
             LogManager.debug_print(f"加载强制更新缓存失败: {str(e)}")
         return {}
@@ -217,9 +216,8 @@ class VersionChecker:
             
             if os.path.exists(config_file):
                 try:
-                    with open(config_file, 'r', encoding='utf-8') as f:
-                        config = json.load(f)
-                except json.JSONDecodeError:
+                    config = load_json(config_file)
+                except ValueError:
                     config = {}
             else:
                 config = {}
@@ -307,10 +305,14 @@ class VersionChecker:
         return '[FORCE_UPDATE]' in release_body.upper()
     
     def _get_download_url(self, data: Dict[str, Any]) -> str:
-        """获取下载链接"""
+        """获取下载链接
+
+        Release 资产名可能是 autodoor-behaviortree-x.y.z.zip（CI 打包）
+        或含 windows 的独立文件，两者都接受。
+        """
         for asset in data.get('assets', []):
             asset_name = asset.get('name', '').lower()
-            if 'windows' in asset_name:
+            if 'windows' in asset_name or asset_name.endswith(('.zip', '.7z', '.exe')):
                 return asset.get('browser_download_url', UPDATE_LINKS["download"])
         
         return UPDATE_LINKS["download"]
@@ -341,7 +343,7 @@ class VersionChecker:
         frame.pack(fill=tk.BOTH, expand=True)
         
         ttk.Label(frame, text="⚠️ 需要强制更新",
-                  font=('Arial', 14, 'bold')).pack(pady=(0, 15))
+                  font=('Microsoft YaHei', 14, 'bold')).pack(pady=(0, 15))
         
         ttk.Label(frame, text=f"当前版本: {self.current_version}").pack()
         ttk.Label(frame, text=f"最新版本: {latest_version}").pack(pady=(0, 15))
@@ -546,9 +548,9 @@ class VersionChecker:
         frame.pack(fill=tk.BOTH, expand=True)
         
         ttk.Label(frame, text=f"发现新版本: v{latest_version}", 
-                  font=('Arial', 12, 'bold')).pack(pady=(0, 10))
+                  font=('Microsoft YaHei', 12, 'bold')).pack(pady=(0, 10))
         ttk.Label(frame, text=f"发布日期: {release_date_str}").pack(pady=(0, 10))
-        ttk.Label(frame, text="更新内容:", font=('Arial', 10, 'bold')).pack(anchor='w')
+        ttk.Label(frame, text="更新内容:", font=('Microsoft YaHei', 10, 'bold')).pack(anchor='w')
         
         text_frame = ttk.Frame(frame)
         text_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
@@ -594,9 +596,8 @@ class VersionChecker:
             
             if os.path.exists(config_file):
                 try:
-                    with open(config_file, 'r', encoding='utf-8') as f:
-                        config = json.load(f)
-                except json.JSONDecodeError:
+                    config = load_json(config_file)
+                except ValueError:
                     config = {}
             else:
                 config = {}
@@ -651,7 +652,7 @@ class VersionChecker:
         frame = ttk.Frame(notification_window, padding="20")
         frame.pack(fill=tk.BOTH, expand=True)
         
-        ttk.Label(frame, text="检查更新", font=('Arial', 12, 'bold')).pack(pady=(0, 10))
+        ttk.Label(frame, text="检查更新", font=('Microsoft YaHei', 12, 'bold')).pack(pady=(0, 10))
         ttk.Label(frame, text="当前已是最新版本！", wraplength=260).pack(pady=(0, 15))
         
         ttk.Button(frame, text="确定", command=notification_window.destroy).pack()

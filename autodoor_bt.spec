@@ -56,9 +56,20 @@ data_files = [
     (os.path.join(project_root, 'bt_utils/build_info.json'), 'bt_utils'),
     (os.path.join(project_root, 'drivers/DD64.dll'), 'drivers'),
     (os.path.join(project_root, 'drivers/IbInputSimulator.dll'), 'drivers'),
+    (os.path.join(project_root, 'cli.py'), '.'),
 ] + collect_data_files('rapidocr')
 
-for pkg in ['bt_core', 'bt_gui', 'bt_nodes', 'bt_utils', 'config']:
+# AI 编排 prompt 文件（CLI / DSH 调用，必须随 bt_cli/ai/prompts/ 一起打包）
+_prompts_dir = os.path.join(project_root, 'bt_cli', 'ai', 'prompts')
+if os.path.isdir(_prompts_dir):
+    for _pf in os.listdir(_prompts_dir):
+        if _pf.endswith('.md'):
+            data_files.append((
+                os.path.join(_prompts_dir, _pf),
+                'bt_cli/ai/prompts'
+            ))
+
+for pkg in ['bt_core', 'bt_gui', 'bt_nodes', 'bt_utils', 'bt_cli', 'config']:
     data_files.extend(collect_local_modules(pkg))
 
 try:
@@ -181,7 +192,23 @@ a = Analysis(
         'pywintypes',
         'pythoncom',
         'ctypes',
-    ] + collect_submodules('pynput') + collect_submodules('bt_core') + collect_submodules('bt_gui') + collect_submodules('bt_nodes') + collect_submodules('bt_utils') + collect_submodules('rapidocr'),
+
+        # plugins/uia_bridge 依赖：pywinauto 的 uia backend 走 comtypes，
+        # 两者都有动态加载路径，必须显式声明，否则打包后 import 即失败。
+        'pywinauto',
+        'pywinauto.application',
+        'pywinauto.controls.uiawrapper',
+        'pywinauto.controls.win32_controls',
+        'pywinauto.findwindows',
+        'comtypes',
+        'comtypes.client',
+        'comtypes.stream',
+
+        # REST 服务（打包版能力）：FastAPI/uvicorn 及其动态加载的协议实现
+        'fastapi',
+        'starlette',
+        'uvicorn',
+    ] + collect_submodules('pynput') + collect_submodules('bt_core') + collect_submodules('bt_gui') + collect_submodules('bt_nodes') + collect_submodules('bt_utils') + collect_submodules('bt_plugins') + collect_submodules('rapidocr') + collect_submodules('pywinauto') + collect_submodules('comtypes') + collect_submodules('fastapi') + collect_submodules('starlette') + collect_submodules('uvicorn'),
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -193,7 +220,7 @@ a = Analysis(
         'jax', 'jaxlib', 'timm', 'diffusers', 'peft',
         'gradio', 'streamlit', 'dash',
         
-        'flask', 'django', 'fastapi', 'uvicorn', 'gunicorn',
+        'flask', 'django', 'gunicorn',
         'beautifulsoup4', 'selenium', 'webdriver_manager',
         
         'pyqt5', 'pyside6', 'wxpython', 'tkinterdnd2',
@@ -212,6 +239,30 @@ a = Analysis(
     noarchive=False,
 )
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
+
+# ── CLI 专用可执行体 ──
+# 为什么需要第二个 exe：release 版 GUI 用 console=False，进程没有 stdout 句柄，
+# 被 DSH / CI 以子进程调用时（execSync 捕获 stdout）拿到的永远是空字符串。
+# 因此另出一个 console=True 的同入口 exe，两者共享同一份 _internal 运行时，
+# 增量成本仅为一个小 bootloader（约 2MB），不影响 GUI 体积。
+# 命名不带版本号，便于外部脚本（DSH 工具集）写稳定路径。
+exe_cli = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name='autodoor-cli',
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=True,
+    disable_windowed_traceback=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+    icon=os.path.join(project_root, 'assets', 'icons', 'autodoor.ico'),
+)
 
 exclude_binaries = [
     'onnxruntime_providers_cuda.dll',
@@ -250,6 +301,7 @@ exe = EXE(
 
 coll = COLLECT(
     exe,
+    exe_cli,
     a.binaries,
     a.zipfiles,
     a.datas,

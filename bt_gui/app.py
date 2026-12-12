@@ -1,7 +1,7 @@
 import customtkinter as ctk
 import os
 import sys
-from tkinter import messagebox, StringVar
+from tkinter import messagebox
 
 from .theme import Theme, init_theme
 from .bt_editor import BehaviorTreeEditor
@@ -29,6 +29,9 @@ class BehaviorTreeApp(ctk.CTk):
         init_theme()
         
         super().__init__()
+
+        # 必须在创建任何控件之前统一字体，避免 CTk 默认 Roboto 回退到日文字体
+        Theme.apply_default_font(self)
         
         self._dark_colors = Theme.get_dark_colors()
         self._keyfield_active = False
@@ -47,6 +50,7 @@ class BehaviorTreeApp(ctk.CTk):
         
         self._create_ui()
         self._setup_shortcuts()
+        self._install_alpha_guard()
 
         self._restore_last_file()
 
@@ -299,32 +303,6 @@ class BehaviorTreeApp(ctk.CTk):
         except ImportError:
             pass
 
-        # ============================================================
-        # 登录 UI 暂不对外开放（注释保留，后端登录接口仍可用）
-        # 如需恢复，取消下方注释即可
-        # ============================================================
-        # self._auth_btn = ctk.CTkButton(
-        #     left_section,
-        #     text="登录",
-        #     width=60,
-        #     height=28,
-        #     font=Theme.get_font('xs'),
-        #     fg_color=self._dark_colors['primary'],
-        #     hover_color=self._dark_colors['primary_hover'],
-        #     corner_radius=4,
-        #     command=self._on_auth_click
-        # )
-        # self._auth_btn.pack(side='left', padx=Theme.DIMENSIONS['spacing_sm'])
-        #
-        # self._auth_status_var = StringVar(value="未登录")
-        # self._auth_status_label = ctk.CTkLabel(
-        #     left_section,
-        #     textvariable=self._auth_status_var,
-        #     font=Theme.get_font('xs'),
-        #     text_color=self._dark_colors['text_muted']
-        # )
-        # self._auth_status_label.pack(side='left', padx=(0, Theme.DIMENSIONS['spacing_sm']))
-        
         center_section = ctk.CTkFrame(top_bar_content, fg_color='transparent')
         center_section.pack(side='left', expand=True)
         
@@ -468,9 +446,11 @@ class BehaviorTreeApp(ctk.CTk):
         import traceback
         try:
             import bt_plugins
-            builtin_dir = os.path.join(os.path.dirname(bt_plugins.__file__), 'builtin')
-            # 用户插件目录（项目根目录下的 plugins/）
-            user_plugin_dir = os.path.join(os.getcwd(), 'plugins')
+            from bt_utils.resource_manager import ensure_user_plugin_dir, get_builtin_plugins_dir
+            builtin_dir = get_builtin_plugins_dir()
+            # 用户插件目录（打包版 = exe 同级 plugins/，开发版 = 项目根 plugins/）
+            # 首次运行必须创建，否则用户不知道插件应该放在哪里
+            user_plugin_dir = ensure_user_plugin_dir()
 
             plugin_context = PluginContext(settings=self._settings)
             self._plugin_loader = PluginLoader(plugin_context)
@@ -489,7 +469,12 @@ class BehaviorTreeApp(ctk.CTk):
                     if self._plugin_loader.load_plugin(plugin_dir):
                         loaded_count += 1
 
-            LogManager.debug_print(f"[Plugin] 插件系统初始化完成，已加载 {loaded_count} 个插件")
+            # 恢复上次运行中被启动过的插件（autostart 持久化标记）
+            started_count = self._plugin_loader.autostart_all()
+            LogManager.debug_print(
+                f"[Plugin] 插件系统初始化完成，已加载 {loaded_count} 个插件，"
+                f"自动启动 {started_count} 个上次启用的插件"
+            )
 
             # 将插件 loader 注入节点面板，使插件节点能动态显示
             if hasattr(self.behavior_tree, 'palette'):
@@ -542,25 +527,6 @@ class BehaviorTreeApp(ctk.CTk):
         else:
             from tkinter import messagebox
             messagebox.showinfo("检查更新", "版本检查器未初始化")
-    
-    def _on_auth_click(self):
-        if hasattr(self, 'behavior_tree') and self.behavior_tree:
-            login_manager = getattr(self.behavior_tree, '_login_manager', None)
-            if login_manager and login_manager.is_authenticated():
-                self.behavior_tree._on_logout_click()
-            else:
-                self.behavior_tree._on_login_click()
-    
-    def set_auth_status(self, authenticated: bool, username: str = ""):
-        if hasattr(self, '_auth_btn') and hasattr(self, '_auth_status_var') and hasattr(self, '_auth_status_label'):
-            if authenticated:
-                self._auth_btn.configure(text="登出", fg_color=self._dark_colors['error'], hover_color='#DC2626')
-                self._auth_status_var.set(username)
-                self._auth_status_label.configure(text_color=Theme.COLORS['success'])
-            else:
-                self._auth_btn.configure(text="登录", fg_color=self._dark_colors['primary'], hover_color=self._dark_colors['primary_hover'])
-                self._auth_status_var.set("未登录")
-                self._auth_status_label.configure(text_color=self._dark_colors['text_muted'])
     
     def _get_current_tab(self) -> str:
         """获取当前Tab ID"""
@@ -817,7 +783,64 @@ class BehaviorTreeApp(ctk.CTk):
             thread = threading.Thread(target=_run_ws, daemon=True)
             thread.start()
 
+    def _install_alpha_guard(self):
+        """防止跨显示器 DPI 缩放后主窗口停留在半透明状态
+
+        customtkinter 的 ScalingTracker 在切换 DPI 时会临时把窗口 alpha 设为 0.15，
+        若缩放回调异常或窗口状态变化，恢复步骤会被跳过。主窗口本身从不主动透明，
+        因此这里做兜底恢复。
+        """
+        self._alpha_guard_job = None
+        self._alpha_check_job = None
+        self.bind("<Configure>", self._on_main_window_configure, add="+")
+        self._schedule_alpha_guard()
+
+    def _schedule_alpha_guard(self):
+        self._alpha_guard_job = self.after(1000, self._alpha_guard_tick)
+
+    def _alpha_guard_tick(self):
+        self._check_main_window_alpha()
+        self._schedule_alpha_guard()
+
+    def _on_main_window_configure(self, event):
+        if event.widget is not self:
+            return
+        if self._alpha_check_job is not None:
+            try:
+                self.after_cancel(self._alpha_check_job)
+            except Exception:
+                pass
+        self._alpha_check_job = self.after(300, self._check_main_window_alpha)
+
+    def _check_main_window_alpha(self):
+        self._alpha_check_job = None
+        try:
+            alpha = float(self.attributes("-alpha"))
+            if alpha < 0.99:
+                self.attributes("-alpha", 1.0)
+                LogManager.debug_print(
+                    f"[WARN] 检测到主窗口透明度异常({alpha:.2f})，已恢复为不透明"
+                )
+        except Exception:
+            pass
+
     def _on_close(self):
+        for job in (getattr(self, '_alpha_guard_job', None), getattr(self, '_alpha_check_job', None)):
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except Exception:
+                    pass
+
+        if hasattr(self, "script_editor") and self.script_editor.has_unsaved_changes():
+            result = messagebox.askyesnocancel(
+                "保存脚本", "脚本有未保存的修改，是否保存？", parent=self
+            )
+            if result is None:
+                return
+            if result and not self.script_editor._save_script():
+                return
+
         # 停止所有已启动的插件
         if hasattr(self, '_plugin_loader') and self._plugin_loader:
             try:

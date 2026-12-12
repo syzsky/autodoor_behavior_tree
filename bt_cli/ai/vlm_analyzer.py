@@ -7,6 +7,7 @@ import base64
 from typing import Dict, Any, List
 
 from bt_cli.ai.llm_client import LLMClient
+from bt_cli.ai.resource_path import get_resource_path
 
 
 class VLMAnalysisError(Exception):
@@ -21,7 +22,7 @@ class VLMAnalyzer:
     生成建议值。
     """
 
-    PROMPT_FILE = os.path.join(os.path.dirname(__file__), "prompts", "vlm_analysis.md")
+    PROMPT_FILE = get_resource_path(__file__, "prompts", "vlm_analysis.md")
 
     def __init__(self, vlm_client: LLMClient = None):
         self._vlm = vlm_client
@@ -77,12 +78,20 @@ class VLMAnalyzer:
         self._debug(f"[VLM] 请求成功，原始返回内容: {result['content'][:300]}")
         try:
             data = json.loads(result["content"])
-            suggestions = data.get("suggestions", [])
         except json.JSONDecodeError as e:
             self._debug(f"[VLM] JSON 解析失败: {e}")
             raise VLMAnalysisError(
                 f"VLM 返回的 JSON 无效: {e}\n原始内容: {result['content'][:500]}"
             ) from e
+
+        if not isinstance(data, dict):
+            self._debug(f"[VLM] JSON 顶层非对象: {type(data).__name__}")
+            raise VLMAnalysisError(
+                f"VLM 返回的 JSON 应为对象，实际为 {type(data).__name__}: "
+                f"{result['content'][:500]}"
+            )
+
+        suggestions = data.get("suggestions", [])
 
         self._debug(f"[VLM] 解析到建议值 {len(suggestions)} 条")
         return suggestions

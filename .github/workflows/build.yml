@@ -1,44 +1,316 @@
-name: Build Windows EXE
+# GitHub Actions 配置文件
+# 实现 Windows 统一版自动构建（DD/Normal 合并为单一版本）
+# 适配模块化架构 v2.x
+name: AutoDoor BehaviorTree Build and Release
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ master, refactor, test, behavior_tree, debug ]
+    tags: [ 'autodoor_V*' ]
+  pull_request:
+    branches: [ master ]
   workflow_dispatch:
+    inputs:
+      release_type:
+        description: 'Release type (major/minor/patch)'
+        required: false
+        default: 'patch'
+
+env:
+  PYTHON_VERSION: '3.12'
 
 jobs:
-  build:
+  build-windows:
+    name: Build Windows (Unified)
     runs-on: windows-latest
-    
     steps:
     - uses: actions/checkout@v4
-    
+      with:
+        fetch-depth: 0
+        fetch-tags: true
+
+    - name: Get version from build_config.json
+      id: get_version
+      run: |
+        $VERSION = (Get-Content build_config.json | ConvertFrom-Json).version
+        Write-Host "Version: $VERSION"
+        echo "VERSION=$VERSION" >> $env:GITHUB_OUTPUT
+
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
-        python-version: '3.10'
-    
+        python-version: ${{ env.PYTHON_VERSION }}
+        cache: 'pip'
+
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install pyinstaller
-        pip install Pillow pyautogui customtkinter requests
-    
-    - name: Build AutoDoor EXE
+        pip install -r requirements.txt -r requirements-dev.txt pyinstaller
+
+    - name: Run tests
+      run: python -m pytest tests -q
+
+    - name: Generate build info
       run: |
-        pyinstaller --onefile --clean --noconfirm main.py
-        Move-Item -Path dist\main.exe -Destination AutoDoor.exe
-      working-directory: .
-    
-    - name: Build AI Assistant EXE
+        python generate_build_info.py
+        Write-Host "Generated build_info.json:"
+        Get-Content bt_utils/build_info.json
+
+    - name: Verify module structure
       run: |
-        pyinstaller --onefile --clean --noconfirm game_bot_assistant.py
-        Move-Item -Path dist\game-bot-assistant.exe -Destination AI_Assistant.exe
-      working-directory: .
-    
-    - name: Upload artifacts
+        Write-Host "Verifying module structure..."
+        $modules = @("bt_core", "bt_gui", "bt_nodes", "bt_utils", "config")
+        foreach ($module in $modules) {
+          if (Test-Path "${{ github.workspace }}\$module") {
+            Write-Host "OK Module '$module' found"
+            Get-ChildItem "${{ github.workspace }}\$module" | Select-Object Name
+          } else {
+            Write-Host "ERROR Module '$module' not found"
+            exit 1
+          }
+        }
+
+    - name: Verify DD driver file
+      run: |
+        if (Test-Path "${{ github.workspace }}\drivers\DD64.dll") {
+          Write-Host "OK DD64.dll found"
+          Get-Item "${{ github.workspace }}\drivers\DD64.dll" | Select-Object Name, Length
+        } else {
+          Write-Host "WARN DD64.dll not found in drivers directory"
+        }
+
+    - name: Verify RapidOCR installation
+      run: |
+        python -c "import rapidocr; print('RapidOCR version:', rapidocr.__version__)"
+        python -c "import onnxruntime; print('ONNX Runtime version:', onnxruntime.__version__)"
+
+    - name: Build Unified Version with PyInstaller
+      run: pyinstaller autodoor_bt.spec --noconfirm
+
+    - name: Post-process release package
+      run: |
+        $VERSION = "${{ steps.get_version.outputs.VERSION }}"
+        python scripts/post_build.py "dist/autodoor-behaviortree-$VERSION"
+
+    - name: Smoke test packaged CLI
+      shell: pwsh
+      run: |
+        $VERSION = "${{ steps.get_version.outputs.VERSION }}"
+        $CLI = "${{ github.workspace }}\dist\autodoor-behaviortree-$VERSION\autodoor-cli.exe"
+        $SMOKE = Join-Path $env:RUNNER_TEMP "autodoor-smoke"
+        New-Item -ItemType Directory -Force -Path $SMOKE | Out-Null
+
+        $OK_TREE = @'
+        {
+          "version": "2.1",
+          "format_type": "behavior_tree",
+          "root_node": "root",
+          "nodes": {
+            "root": {"id": "root", "type": "SequenceNode", "name": "根", "config": {}},
+            "delay": {"id": "delay", "type": "DelayNode", "name": "等待", "config": {"duration_ms": 100}}
+          },
+          "connections": [{"parent_id": "root", "child_id": "delay"}]
+        }
+        '@
+        Set-Content -Path "$SMOKE\ok.json" -Value $OK_TREE -Encoding utf8
+
+        $FAIL_TREE = @'
+        {
+          "version": "2.1",
+          "format_type": "behavior_tree",
+          "root_node": "root",
+          "nodes": {
+            "root": {"id": "root", "type": "SequenceNode", "name": "根", "config": {}},
+            "img": {"id": "img", "type": "ImageConditionNode", "name": "找图", "config": {"template_path": "./images/none.png", "threshold": 0.9}}
+          },
+          "connections": [{"parent_id": "root", "child_id": "img"}]
+        }
+        '@
+        Set-Content -Path "$SMOKE\fail.json" -Value $FAIL_TREE -Encoding utf8
+
+        $LONG_TREE = @'
+        {
+          "version": "2.1",
+          "format_type": "behavior_tree",
+          "root_node": "root",
+          "nodes": {
+            "root": {"id": "root", "type": "SequenceNode", "name": "根", "config": {}},
+            "delay": {"id": "delay", "type": "DelayNode", "name": "等待", "config": {"duration_ms": 12000}}
+          },
+          "connections": [{"parent_id": "root", "child_id": "delay"}]
+        }
+        '@
+        Set-Content -Path "$SMOKE\long.json" -Value $LONG_TREE -Encoding utf8
+
+        & $CLI run "$SMOKE\ok.json" --headless
+        if ($LASTEXITCODE -ne 0) { Write-Error "normal run exit code: $LASTEXITCODE"; exit 1 }
+
+        & $CLI run "$SMOKE\fail.json" --headless
+        if ($LASTEXITCODE -ne 2) { Write-Error "preflight failure exit code: $LASTEXITCODE"; exit 1 }
+
+        & $CLI run "$SMOKE\fail.json" --headless --no-preflight
+        if ($LASTEXITCODE -ne 1) { Write-Error "runtime failure exit code: $LASTEXITCODE"; exit 1 }
+
+        & $CLI plugin nodes | Out-Null
+        if ($LASTEXITCODE -ne 0) { Write-Error "plugin nodes exit code: $LASTEXITCODE"; exit 1 }
+
+        $REST_OUT = Join-Path $SMOKE "rest.out"
+        $REST_ERR = Join-Path $SMOKE "rest.err"
+        $PROC = Start-Process -FilePath $CLI -ArgumentList @('run', "$SMOKE\long.json", '--headless', '--rest', '--rest-port', '18080') -PassThru -WindowStyle Hidden -RedirectStandardOutput $REST_OUT -RedirectStandardError $REST_ERR
+        $HEALTHY = $false
+        for ($i = 0; $i -lt 60; $i++) {
+          Start-Sleep -Milliseconds 500
+          try {
+            Invoke-RestMethod -Uri 'http://127.0.0.1:18080/api/v1/health' -TimeoutSec 2 | Out-Null
+            $HEALTHY = $true
+            break
+          } catch { }
+        }
+        $EXITED = $PROC.HasExited
+        if (-not $EXITED) { Stop-Process -Id $PROC.Id -Force }
+        if (-not $HEALTHY) {
+          Write-Host "REST process exited early: $EXITED"
+          if (Test-Path $REST_OUT) { Get-Content $REST_OUT }
+          if (Test-Path $REST_ERR) { Get-Content $REST_ERR }
+          Write-Error "REST health check failed"
+          exit 1
+        }
+
+        Write-Host "Packaged CLI smoke test passed"
+
+    - name: Verify build output
+      run: |
+        $VERSION = "${{ steps.get_version.outputs.VERSION }}"
+        $EXE_NAME = "autodoor-behaviortree-$VERSION.exe"
+        $DIR_NAME = "autodoor-behaviortree-$VERSION"
+        
+        if (Test-Path "${{ github.workspace }}\dist\$DIR_NAME\$EXE_NAME") {
+          Write-Host "OK Build successful: $EXE_NAME found"
+          Get-Item "${{ github.workspace }}\dist\$DIR_NAME\$EXE_NAME" | Select-Object Name, Length, LastWriteTime
+          if (Test-Path "${{ github.workspace }}\dist\$DIR_NAME\drivers\DD64.dll") {
+            Write-Host "OK DD64.dll included in build"
+          } else {
+            Write-Host "WARN DD64.dll not found in build output"
+          }
+        } else {
+          Write-Host "ERROR Build failed: $EXE_NAME not found"
+          Write-Host "Looking for: ${{ github.workspace }}\dist\$DIR_NAME\$EXE_NAME"
+          exit 1
+        }
+
+        # Release must ship the whitelisted plugins; the GUI version is useless
+        # without vlm_vision / uia_bridge and the example plugin.
+        foreach ($p in @("example", "uia_bridge", "vlm_vision")) {
+          $manifest = "${{ github.workspace }}\dist\$DIR_NAME\plugins\$p\plugin.json"
+          if (Test-Path $manifest) {
+            Write-Host "OK plugin bundled: $p"
+          } else {
+            Write-Host "ERROR plugin missing from release: $p"
+            exit 1
+          }
+        }
+
+    - name: Archive Windows build
       uses: actions/upload-artifact@v4
       with:
-        name: AutoDoor_AI_Assistant_v7
-        path: |
-          AutoDoor.exe
-          AI_Assistant.exe
+        name: autodoor-behaviortree-${{ steps.get_version.outputs.VERSION }}
+        path: dist/autodoor-behaviortree-${{ steps.get_version.outputs.VERSION }}
+
+  deploy:
+    name: Deploy to GitHub Releases
+    runs-on: ubuntu-latest
+    needs: [build-windows]
+    if: startsWith(github.ref, 'refs/tags/autodoor_V') || github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main'
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        fetch-tags: true
+
+    - name: Install zip command
+      run: sudo apt-get update && sudo apt-get install -y zip jq
+
+    - name: Get current version from build_config.json
+      id: get_version
+      run: |
+        VERSION=$(jq -r '.version' build_config.json)
+        
+        if [[ -z "$VERSION" ]]; then
+          VERSION=$(git tag -l "autodoor_V*" | sort -V | tail -n 1 | sed 's/^autodoor_V//' || echo "0.0.0")
+        fi
+        
+        echo "VERSION=${VERSION}" >> $GITHUB_OUTPUT
+        echo "_autodoor_TAG=autodoor_V${VERSION}" >> $GITHUB_OUTPUT
+
+    - name: Check if release already exists
+      id: release_check
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        TAG="${{ steps.get_version.outputs._autodoor_TAG }}"
+        if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+          echo "exists=true" >> "$GITHUB_OUTPUT"
+          echo "Release $TAG already exists; skip tag creation and asset upload"
+        else
+          echo "exists=false" >> "$GITHUB_OUTPUT"
+          echo "Release $TAG not found; will create"
+        fi
+
+    - name: Check if need to create tag
+      id: check_tag
+      run: |
+        AUTODOOR_TAG="${{ steps.get_version.outputs._autodoor_TAG }}"
+        
+        echo "Autodoor tag: $AUTODOOR_TAG"
+        
+        TAG_EXISTS=$(git tag -l "$AUTODOOR_TAG" | wc -l)
+        
+        if [[ "$TAG_EXISTS" == "0" ]]; then
+          echo "Tag not exists, need to create"
+          echo "CREATE_TAG=true" >> $GITHUB_OUTPUT
+        else
+          echo "Tag already exists, skip creation"
+          echo "CREATE_TAG=false" >> $GITHUB_OUTPUT
+        fi
+
+    - name: Create tag if needed
+      if: steps.release_check.outputs.exists == 'false' && steps.check_tag.outputs.CREATE_TAG == 'true'
+      run: |
+        git config --global user.email "61274520+wdhq4261761@users.noreply.github.com"
+        git config --global user.name "wdhq4261761"
+        
+        TAG_NAME="${{ steps.get_version.outputs._autodoor_TAG }}"
+        git tag -a "$TAG_NAME" -m "Release $TAG_NAME"
+        git push origin "$TAG_NAME"
+        echo "Created and pushed tag: $TAG_NAME"
+
+    - name: Download Windows build
+      if: steps.release_check.outputs.exists == 'false'
+      uses: actions/download-artifact@v4
+      with:
+        name: autodoor-behaviortree-${{ steps.get_version.outputs.VERSION }}
+        path: windows-build
+
+    - name: Create zip archive
+      if: steps.release_check.outputs.exists == 'false'
+      run: |
+        zip -r autodoor-behaviortree-${{ steps.get_version.outputs.VERSION }}.zip windows-build/
+
+    - name: Create Release and upload assets
+      if: steps.release_check.outputs.exists == 'false'
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: ${{ steps.get_version.outputs._autodoor_TAG }}
+        name: Release ${{ steps.get_version.outputs.VERSION }}
+        body_path: UPDATE_CONTENT.md
+        draft: false
+        prerelease: false
+        files: |
+          autodoor-behaviortree-${{ steps.get_version.outputs.VERSION }}.zip

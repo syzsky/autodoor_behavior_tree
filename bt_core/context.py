@@ -39,6 +39,10 @@ class ExecutionContext:
         self._path_resolver = None
         self._stats_collector = None
         self._bound_window: Optional[int] = None
+        # 截图通道：printwindow（默认，PC 原生）| screengrab（安卓窗口按屏幕抓取）
+        self._capture_mode: str = "printwindow"
+        # 绑定窗口内容区顶部需要扣除的标题栏高度（apkstart 应用窗口为 38px）
+        self._content_offset_top: int = 0
         self._previous_foreground_window: Optional[int] = None
         self._subtree_stack: List[str] = []
         self._parent_context: Optional['ExecutionContext'] = None
@@ -276,11 +280,17 @@ class ExecutionContext:
 
         # 执行截图
         if self._bound_window:
-            from bt_utils.window_capture import WindowCapture
-            if region:
-                screenshot = WindowCapture.capture_window_region(self._bound_window, region)
+            if self._capture_mode == "screengrab":
+                from bt_utils.window_screen_capture import capture_window_content
+                screenshot = capture_window_content(
+                    self._bound_window, region, self._content_offset_top
+                )
             else:
-                screenshot = WindowCapture.capture_window(self._bound_window)
+                from bt_utils.window_capture import WindowCapture
+                if region:
+                    screenshot = WindowCapture.capture_window_region(self._bound_window, region)
+                else:
+                    screenshot = WindowCapture.capture_window(self._bound_window)
         else:
             if self._screenshot_manager is None:
                 from bt_utils.screenshot import ScreenshotManager
@@ -300,106 +310,77 @@ class ExecutionContext:
         from bt_utils.input_manager import InputControllerManager
         return InputControllerManager()
 
-    def execute_key_press(self, key: str, action: str = "press", duration: int = 0) -> None:
-        """执行按键操作"""
+    def execute_key_press(self, key: str, action: str = "press", duration: int = 0) -> bool:
+        """执行按键操作；输入后端不可用时返回 False。"""
         manager = self._get_input_manager()
         kwargs = {}
         if manager.get_keyboard_method() == "bg" and self._bound_window:
             kwargs["hwnd"] = self._bound_window
         engine = manager.get_keyboard_engine(**kwargs)
-        if engine:
-            engine.key_press(key, action, duration)
+        if engine is None:
+            LogManager.debug_print("[WARN] [CTX] key_press: 引擎为空，未执行按键")
+            return False
 
+        engine.key_press(key, action, duration)
         self._screenshot_cache.clear()
+        return True
 
     def execute_mouse_click(self, button: str = "left", position: tuple = None,
                            action: str = "press", duration: int = 0,
-                           x_float: int = 0, y_float: int = 0) -> None:
-        """执行鼠标点击（全局自动坐标转换）"""
-        import time
-        start_time = time.time()
-        
+                           x_float: int = 0, y_float: int = 0) -> bool:
+        """执行鼠标点击（全局自动坐标转换）；输入后端不可用时返回 False。"""
         manager = self._get_input_manager()
         mouse_method = manager.get_mouse_method()
-        original_position = position
-        
-        LogManager.run_log(f"[CTX] mouse_click: === 开始 === button={button}, action={action}, duration={duration}, x_float={x_float}, y_float={y_float}")
-        LogManager.run_log(f"[CTX] mouse_click: 原始位置 pos={position}, mouse_method={mouse_method}, bound_window={self._bound_window}")
-        
-        if self._bound_window:
-            from bt_utils.window_manager import WindowManager
-            window_rect = WindowManager.get_window_rect(self._bound_window)
-            is_foreground = WindowManager.is_foreground_window(self._bound_window)
-            LogManager.run_log(f"[CTX] mouse_click: 绑定窗口 rect={window_rect}, is_foreground={is_foreground}")
 
         if position:
             if mouse_method == "bg" and self._bound_window:
-                LogManager.run_log(f"[CTX] mouse_click: 后台模式，坐标不转换")
+                pass
             elif self._bound_window:
-                LogManager.run_log(f"[CTX] mouse_click: 执行坐标转换（客户区→屏幕）")
                 position = self.convert_to_screen_coords(position)
-                LogManager.run_log(f"[CTX] mouse_click: 坐标转换结果: {original_position} → {position}")
-                if original_position != position:
-                    offset_x = position[0] - original_position[0]
-                    offset_y = position[1] - original_position[1]
-                    LogManager.run_log(f"[CTX] mouse_click: 转换偏移量: ({offset_x}, {offset_y})")
-            else:
-                LogManager.run_log(f"[CTX] mouse_click: 无绑定窗口，坐标不转换")
 
             if x_float > 0 or y_float > 0:
                 from bt_utils.helpers import get_random_value
                 px = get_random_value(position[0], x_float, min_value=0)
                 py = get_random_value(position[1], y_float, min_value=0)
                 position = (px, py)
-                LogManager.run_log(f"[CTX] mouse_click: 添加随机浮动后 pos={position}")
 
         kwargs = {}
         if mouse_method == "bg" and self._bound_window:
             kwargs["hwnd"] = self._bound_window
 
         engine = manager.get_mouse_engine(**kwargs)
-        engine_name = type(engine).__name__ if engine else None
-        LogManager.run_log(f"[CTX] mouse_click: 获取引擎成功 engine={engine_name}, 最终位置 pos={position}")
-        
-        if engine:
-            LogManager.run_log(f"[CTX] mouse_click: 调用引擎 mouse_click...")
-            engine.mouse_click(button, position, action, duration)
-            LogManager.run_log(f"[CTX] mouse_click: 引擎调用完成")
-        else:
-            LogManager.run_log(f"[CTX] mouse_click: 警告 - 引擎为空，未执行点击")
 
-        elapsed_ms = (time.time() - start_time) * 1000
-        LogManager.run_log(f"[CTX] mouse_click: === 结束 === 耗时 {elapsed_ms:.2f}ms")
+        if engine is None:
+            LogManager.debug_print("[WARN] [CTX] mouse_click: 引擎为空，未执行点击")
+            return False
 
+        engine.mouse_click(button, position, action, duration)
         self._screenshot_cache.clear()
+        return True
 
     def execute_mouse_move(self, position: tuple, relative: bool = False,
                            x_float: int = 0, y_float: int = 0) -> None:
         """执行鼠标移动（全局自动坐标转换）"""
         manager = self._get_input_manager()
         mouse_method = manager.get_mouse_method()
-        original_position = position
 
         if position:
             if mouse_method == "bg" and self._bound_window and not relative:
-                LogManager.run_log(f"[CTX] mouse_move: 后台模式，坐标不转换 pos={position}")
+                pass
             elif self._bound_window and not relative:
                 position = self.convert_to_screen_coords(position)
-                LogManager.run_log(f"[CTX] mouse_move: 坐标转换 {original_position} → {position}")
 
             if x_float > 0 or y_float > 0:
                 from bt_utils.helpers import get_random_value
                 px = get_random_value(position[0], x_float, min_value=0)
                 py = get_random_value(position[1], y_float, min_value=0)
                 position = (px, py)
-                LogManager.run_log(f"[CTX] mouse_move: 浮动后 pos={position}")
 
         kwargs = {}
         if mouse_method == "bg" and self._bound_window:
             kwargs["hwnd"] = self._bound_window
 
         engine = manager.get_mouse_engine(**kwargs)
-        LogManager.run_log(f"[CTX] mouse_move: method={mouse_method}, engine={type(engine).__name__ if engine else None}, pos={position}, relative={relative}")
         if engine:
             engine.mouse_move(position, relative)
 
@@ -413,15 +394,26 @@ class ExecutionContext:
             return engine.get_position()
         return None
 
-    def execute_mouse_scroll(self, amount: int, position: tuple = None) -> None:
-        """执行鼠标滚轮滚动"""
-        manager = self._get_input_manager()
-        kwargs = {}
-        if manager.get_mouse_method() == "bg" and self._bound_window:
-            kwargs["hwnd"] = self._bound_window
-        engine = manager.get_mouse_engine(**kwargs)
-        if engine:
-            engine.mouse_scroll(amount, position)
+    def execute_mouse_scroll(self, amount: int, position: tuple = None,
+                             horizontal: bool = False) -> bool:
+        """执行鼠标滚轮滚动
+
+        Returns:
+            True: 已成功调用引擎；False: 引擎不可用或执行异常
+        """
+        try:
+            manager = self._get_input_manager()
+            kwargs = {}
+            if manager.get_mouse_method() == "bg" and self._bound_window:
+                kwargs["hwnd"] = self._bound_window
+            engine = manager.get_mouse_engine(**kwargs)
+            if not engine:
+                return False
+            engine.mouse_scroll(amount, position, horizontal)
+            return True
+        except Exception as e:
+            LogManager.debug_print(f"[WARN] mouse_scroll failed: {e}")
+            return False
 
     def perform_ocr(self, image, keywords: str = None, language: str = "eng",
                     region: Tuple[int, int, int, int] = None,
@@ -470,9 +462,43 @@ class ExecutionContext:
     def get_bound_window(self) -> Optional[int]:
         return self._bound_window
 
+    def set_capture_mode(self, mode: str) -> None:
+        """设置截图通道
+
+        Args:
+            mode: printwindow（PC 原生）| screengrab（按窗口内容区抓屏幕）
+        """
+        if mode not in ("printwindow", "screengrab"):
+            raise ValueError(f"不支持的截图模式: {mode}")
+        self._capture_mode = mode
+
+    def get_capture_mode(self) -> str:
+        return self._capture_mode
+
+    def set_content_offset_top(self, offset: int) -> None:
+        """设置绑定窗口内容区顶部需要扣除的标题栏高度"""
+        self._content_offset_top = max(0, int(offset or 0))
+
+    def get_content_offset_top(self) -> int:
+        return self._content_offset_top
+
     def convert_to_screen_coords(self, region: tuple) -> tuple:
         if self._bound_window is None:
             return region
+
+        # 有内容区偏移时，以「内容区左上角」为原点换算
+        if self._content_offset_top > 0:
+            from bt_utils.window_geometry import (
+                content_point_to_screen,
+                content_region_to_screen,
+                get_content_rect,
+            )
+            content_rect = get_content_rect(self._bound_window, self._content_offset_top)
+            if content_rect:
+                if len(region) == 2:
+                    return content_point_to_screen(region, content_rect)
+                return content_region_to_screen(region, content_rect)
+
         from bt_utils.coordinate import CoordinateConverter
         if len(region) == 2:
             result = CoordinateConverter.client_to_absolute(region[0], region[1], self._bound_window)

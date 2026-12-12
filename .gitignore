@@ -65,6 +65,7 @@ build_cython/
 
 # AI orchestration intermediate files
 .ai/
+.ai_backup_*/
 
 # Debug logs
 debug_log_*.txt
@@ -81,3 +82,10 @@ logs/
 # TRAE generated artifacts
 .trae-html-share-packages/
 .trae-reports/
+.trae/
+
+# Plugins: ignore all plugin folders except first-party ones shipped with the repo
+plugins/*
+!plugins/file_processor/
+!plugins/vlm_vision/
+!plugins/uia_bridge/
